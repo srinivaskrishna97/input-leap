@@ -192,6 +192,9 @@ private: // HACK
     // another screen owns the clipboard from now on
     void onClipboardTaken();
 
+    // asks Windows to tell us when the clipboard changes.  returns false if it refuses
+    bool watchClipboard();
+
     // warp cursor without discarding queued events
     void warpCursorNoFlush(std::int32_t x, std::int32_t y);
 
@@ -320,6 +323,9 @@ private:
     // true if the other screens take another one for the owner of the
     // clipboard, so that they have to be told when it changes here
     bool m_ownClipboard;
+
+    // whether Windows tells us when the clipboard changes
+    bool m_clipboardWatched;
 
     // the clipboard sequence number up to which changes have been dealt
     // with, or 0 if it could not be read yet

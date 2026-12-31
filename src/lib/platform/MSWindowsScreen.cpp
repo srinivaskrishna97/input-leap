@@ -115,6 +115,7 @@ MSWindowsScreen::MSWindowsScreen(
     m_screensaverActive(false),
     m_window(nullptr),
     m_ownClipboard(false),
+    m_clipboardWatched(false),
     m_clipboardSequence(0),
     m_desks(nullptr),
     m_keyState(nullptr),
@@ -183,8 +184,8 @@ MSWindowsScreen::MSWindowsScreen(
     // the contents is known once there is one.  the clipboard viewer chain, which was used before,
     // falls silent for good when another program leaves it without signing off.
     m_clipboardSequence = GetClipboardSequenceNumber();
-    if (!AddClipboardFormatListener(m_window)) {
-        LOG_WARN("cannot watch the clipboard for changes (error %lu)", GetLastError());
+    if (!watchClipboard()) {
+        LOG_INFO("cannot watch the clipboard for changes yet (error %lu)", GetLastError());
     }
 }
 
@@ -1674,6 +1675,11 @@ MSWindowsScreen::onClipboardChange()
             m_clipboardWorker->discard_updates();
             sendClipboardEvent(EventType::CLIPBOARD_GRABBED, kClipboardClipboard);
             sendClipboardEvent(EventType::CLIPBOARD_GRABBED, kClipboardSelection);
+            if (m_clipboardWorker->current_snapshot()) {
+                // the notification got lost and the contents have been captured since, so
+                // nothing else would tell that they are ready to be sent
+                handle_clipboard_captured();
+            }
         }
     }
     else if (!m_ownClipboard) {
@@ -1682,6 +1688,13 @@ MSWindowsScreen::onClipboardChange()
     }
 
     return true;
+}
+
+bool
+MSWindowsScreen::watchClipboard()
+{
+    m_clipboardWatched = AddClipboardFormatListener(m_window) != FALSE;
+    return m_clipboardWatched;
 }
 
 void
@@ -1790,6 +1803,13 @@ MSWindowsScreen::updateScreenShape()
 
 void MSWindowsScreen::handle_fixes()
 {
+    // Windows denies access to the clipboard until somebody has signed in, which is after the
+    // service has started this program, and while the session is locked.  ask until it agrees.
+    if (!m_clipboardWatched && watchClipboard()) {
+        LOG_INFO("watching the clipboard for changes now");
+        checkClipboards();
+    }
+
     // capture the clipboard if a change notification was missed
     m_clipboardWorker->poll();
 
