@@ -1171,11 +1171,11 @@ MSWindowsClipboardWorker::wait_for_offer_files(std::unique_lock<std::mutex>& loc
             // before it sends it
             limit = clipboard_render_timeout(fetch_.list.entries()[fetch_.current].size);
         }
-        auto deadline = fetch_.last_arrival + limit;
-        if (std::chrono::steady_clock::now() >= deadline) {
+        if (std::chrono::steady_clock::now() >= fetch_.last_arrival + limit) {
             break;
         }
-        done = offer_cv_.wait_until(lock, deadline, over);
+        // the limit gets much shorter when the first piece arrives, so look at it again soon
+        done = offer_cv_.wait_for(lock, std::chrono::seconds(1), over);
     }
 
     if (offer_.active && offer_.offer == offer && offer_.files_ready) {

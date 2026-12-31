@@ -368,7 +368,8 @@ TEST_F(MSWindowsClipboardWorkerTests, paste_of_files_ends_when_they_stop_arrivin
     worker_->file_chunk(piece(described, 0, 5, "second", false));
     EXPECT_FALSE(paste_ends_within(8));
 
-    ASSERT_TRUE(paste_ends_within(15));
+    // Windows ends the paste after 30 seconds by itself, but the worker would still be waiting
+    ASSERT_TRUE(paste_ends_within(12));
     EXPECT_FALSE(paste_.get().ok);
     EXPECT_TRUE(received_file_is_removed("stalled.bin"));
 
