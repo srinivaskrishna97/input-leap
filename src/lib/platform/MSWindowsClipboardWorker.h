@@ -67,6 +67,9 @@ remembers where the files that it captured are, so that they can be sent when an
 pastes them (get_file()), and when offered files are pasted here, it fetches them one by one
 from the other screen (CLIPBOARD_FILE_REQUESTED events answered with file_chunk()) before the
 paste completes.
+
+Windows denies access to the clipboard while the session is locked. An update that arrives then is
+applied once the session has been unlocked.
 */
 class MSWindowsClipboardWorker {
 public:
@@ -121,6 +124,10 @@ public:
         which case it should be applied with apply().
     */
     bool deliver(const MarshalledClipboardPtr& data);
+
+    /*! Drops the updates that have not been applied yet, because something newer has been copied
+        on this computer. */
+    void discard_updates();
 
     /// Tells the worker that the data of \p offer cannot be obtained.
     void offer_unavailable(const ClipboardOffer& offer);
@@ -212,6 +219,8 @@ private:
     void finish_file_fetch(bool ok);
     void keep_file_chunk(const ClipboardFileChunkInfo& chunk);
     fs::path kept_file_path(std::uint64_t hash, std::uint32_t index) const;
+    /// Whether Windows denies access to the clipboard because the session is locked.
+    bool clipboard_locked() const;
     void process_commands();
     bool apply_now(const MarshalledClipboardPtr& data);
     bool clear_now();

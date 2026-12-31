@@ -189,6 +189,9 @@ private: // HACK
     bool onDisplayChange();
     bool onClipboardChange();
 
+    // another screen owns the clipboard from now on
+    void onClipboardTaken();
+
     // warp cursor without discarding queued events
     void warpCursorNoFlush(std::int32_t x, std::int32_t y);
 
@@ -210,9 +213,6 @@ private: // HACK
     // an application wants to paste offered clipboard contents
     void handle_clipboard_data_needed(const Event& event);
     void handle_clipboard_file_needed(const Event& event);
-
-    // fix the clipboard viewer chain
-    void fixClipboardViewer();
 
     // enable/disable special key combinations so we can catch/pass them
     void enableSpecialKeys(bool) const;
@@ -314,10 +314,16 @@ private:
     bool m_screensaverActive;
 
     // clipboard stuff.  our window is used mainly as a clipboard
-    // owner and as a link in the clipboard viewer chain.
+    // owner and to get told when the clipboard changes.
     HWND m_window;
-    HWND m_nextClipboardWindow;
+
+    // true if the other screens take another one for the owner of the
+    // clipboard, so that they have to be told when it changes here
     bool m_ownClipboard;
+
+    // the clipboard sequence number up to which changes have been dealt
+    // with, or 0 if it could not be read yet
+    DWORD m_clipboardSequence;
 
     // reads and writes the clipboard in the background
     std::unique_ptr<MSWindowsClipboardWorker> m_clipboardWorker;

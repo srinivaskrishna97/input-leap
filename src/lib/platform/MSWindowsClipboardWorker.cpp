@@ -27,6 +27,7 @@
 #include "base/IEventQueue.h"
 #include "base/Log.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -95,6 +96,9 @@ const UINT kClipboardCaptureDelayMs = 100;
 const UINT kClipboardRetryDelayMs = 50;
 const int kClipboardMaxCaptureRetries = 40;
 const int kClipboardMaxApplyRetries = 40;
+
+// How often to check whether the session has been unlocked, see clipboard_locked().
+const UINT kClipboardLockedRetryDelayMs = 500;
 
 // Right after files are copied in Explorer, the clipboard holds only OLE's markers, which
 // InputLeap does not recognize, and the GUI sends the paths of the files a moment later. A
@@ -394,6 +398,11 @@ void MSWindowsClipboardWorker::post_capture()
 void MSWindowsClipboardWorker::poll()
 {
     DWORD sequence = GetClipboardSequenceNumber();
+    if (sequence == 0) {
+        // Windows denies access to the clipboard while the session is locked, so there is
+        // nothing to capture until it is unlocked
+        return;
+    }
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (capture_pending_ || (snapshot_ && snapshot_sequence_ == sequence) ||
@@ -508,17 +517,60 @@ void MSWindowsClipboardWorker::offer_unavailable(const ClipboardOffer& offer)
     }
 }
 
+void MSWindowsClipboardWorker::discard_updates()
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    commands_.clear();
+}
+
 void MSWindowsClipboardWorker::offers_unavailable()
 {
     std::lock_guard<std::mutex> lock(mutex_);
+
+    // offers that still wait to be put on the clipboard would only make pastes wait in vain
+    commands_.erase(std::remove_if(commands_.begin(), commands_.end(),
+                                   [](const Command& command) {
+                                       return command.kind == Command::Kind::Offer &&
+                                              !command.data;
+                                   }),
+                    commands_.end());
+
     if (offer_.active && !offer_.data) {
         offer_.unavailable = true;
         offer_cv_.notify_all();
     }
 }
 
+bool MSWindowsClipboardWorker::clipboard_locked() const
+{
+    // The sequence number can be read while another program has the clipboard open, but not while
+    // the session is locked. It is also 0 if nothing was ever copied in this session.
+    if (GetClipboardSequenceNumber() != 0) {
+        return false;
+    }
+    if (!OpenClipboard(window_)) {
+        return true;
+    }
+    CloseClipboard();
+    return false;
+}
+
 void MSWindowsClipboardWorker::process_commands()
 {
+    if (clipboard_locked()) {
+        // the update waits until the session is unlocked. each one replaces the contents of the
+        // whole clipboard, so only the latest matters by then.
+        std::lock_guard<std::mutex> lock(mutex_);
+        while (commands_.size() > 1) {
+            commands_.pop_front();
+        }
+        if (!commands_.empty()) {
+            apply_retries_ = 0;
+            SetTimer(window_, kClipboardWorkerRetryTimer, kClipboardLockedRetryDelayMs, nullptr);
+        }
+        return;
+    }
+
     while (true) {
         Command command;
         {

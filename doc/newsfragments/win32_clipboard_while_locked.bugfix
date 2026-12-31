@@ -1,0 +1,1 @@
+Contents that were copied on another computer while a Windows computer was locked are now on its clipboard once it is unlocked, and InputLeap no longer keeps trying to read the clipboard, and filling its log, while the computer is locked.

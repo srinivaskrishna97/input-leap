@@ -1,0 +1,1 @@
+On Windows, copying no longer silently stops working towards the other computers when another program disturbs the clipboard viewer chain; InputLeap now watches the clipboard with a clipboard format listener, as Microsoft recommends.
