@@ -28,6 +28,10 @@ QInputLeapApplication::QInputLeapApplication(int& argc, char** argv) :
     QApplication(argc, argv)
 {
     s_Instance = this;
+
+    // when the computer shuts down or the user signs out, this program is ended without the main
+    // window being destroyed, which would save the settings
+    connect(this, &QGuiApplication::commitDataRequest, this, &QInputLeapApplication::commitData);
 }
 
 QInputLeapApplication::~QInputLeapApplication() = default;

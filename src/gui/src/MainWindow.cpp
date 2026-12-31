@@ -635,6 +635,10 @@ void MainWindow::start_cmd_app()
         return;
     }
 
+    // remember what was entered, e.g. the server's address, right away.  this program may not get
+    // the chance to do it when it ends, e.g. because the computer is turned off.
+    saveSettings();
+
     if (desktopMode)
     {
         connect(cmd_app_process_, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this, &MainWindow::cmd_app_finished);
