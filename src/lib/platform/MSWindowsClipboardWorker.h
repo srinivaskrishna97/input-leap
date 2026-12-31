@@ -230,6 +230,7 @@ private:
                           ClipboardFileRequestInfo& request);
     bool request_next_file(ClipboardFileRequestInfo& request);
     void finish_file_fetch(bool ok);
+    void remove_abandoned_files();
     void keep_file_chunk(const ClipboardFileChunkInfo& chunk);
     fs::path kept_file_path(std::uint64_t hash, std::uint32_t index) const;
     /// Whether Windows denies access to the clipboard because the session is locked.
@@ -306,6 +307,8 @@ private:
 
     // shared between the threads, guarded by mutex_
     FileFetch fetch_;
+    // where files of failed pastes are, which the worker thread removes
+    std::vector<fs::path> abandoned_directories_;
     // the files listed by contents, by the hash of the contents: captured here or fetched here
     std::map<std::uint64_t, std::vector<fs::path>> file_paths_;
     std::deque<std::uint64_t> file_paths_order_;

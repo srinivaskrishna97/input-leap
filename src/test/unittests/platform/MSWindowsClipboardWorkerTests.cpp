@@ -17,6 +17,7 @@
 #include "platform/MSWindowsClipboardWorker.h"
 
 #include "base/EventQueue.h"
+#include "common/DataDirectories.h"
 #include "inputleap/Clipboard.h"
 #include "inputleap/ClipboardFiles.h"
 #include "io/filesystem.h"
@@ -191,7 +192,30 @@ public:
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
         EXPECT_TRUE(IsClipboardFormatAvailable(format));
+
+        // the worker keeps the clipboard open until it is ready for a paste
+        if (open_clipboard()) {
+            CloseClipboard();
+        }
         return offer;
+    }
+
+    // files of a paste that failed are removed in the background
+    static bool received_file_is_removed(const std::string& name)
+    {
+        for (int i = 0; i < 500; ++i) {
+            bool found = false;
+            std::error_code ec;
+            fs::recursive_directory_iterator it(DataDirectories::profile() / "clipboard", ec);
+            for (; !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
+                found = found || it->path().filename() == name;
+            }
+            if (!found) {
+                return true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        return false;
     }
 
     static MarshalledClipboardPtr contents(IClipboard::EFormat format, const std::string& data)
@@ -245,6 +269,9 @@ TEST_F(MSWindowsClipboardWorkerTests, paste_ends_when_the_other_screen_has_no_da
     auto text = contents(IClipboard::kText, "hello");
     worker_->offers_available();
     auto described = offer(text, CF_UNICODETEXT);
+
+    // the answer to an earlier paste that has given up already is of no interest anymore
+    worker_->offer_unavailable(described);
 
     start_paste(CF_UNICODETEXT);
     ASSERT_TRUE(events_.wait_for_data_requests(1));
@@ -326,7 +353,7 @@ TEST_F(MSWindowsClipboardWorkerTests, paste_of_files_ends_without_a_connection)
 TEST_F(MSWindowsClipboardWorkerTests, paste_of_files_ends_when_they_stop_arriving)
 {
     ClipboardFileList::Builder builder;
-    ASSERT_TRUE(builder.add_file_size("large.bin", 2ull * 1024 * 1024 * 1024));
+    ASSERT_TRUE(builder.add_file_size("stalled.bin", 2ull * 1024 * 1024 * 1024));
     auto list = contents(IClipboard::kFiles, builder.finish_listing());
     worker_->offers_available();
     auto described = offer(list, CF_HDROP);
@@ -343,11 +370,15 @@ TEST_F(MSWindowsClipboardWorkerTests, paste_of_files_ends_when_they_stop_arrivin
 
     ASSERT_TRUE(paste_ends_within(15));
     EXPECT_FALSE(paste_.get().ok);
+    EXPECT_TRUE(received_file_is_removed("stalled.bin"));
 
-    // the next paste starts over
+    // the next paste starts over, whatever is still on its way from before
     start_paste(CF_HDROP);
     ASSERT_TRUE(events_.wait_for_file_requests(2));
     EXPECT_EQ(events_.file_requests()[1].offset, 0u);
+    worker_->file_chunk(piece(described, 0, 11, "late", false));
+    worker_->file_chunk(piece(described, 0, 0, "first", false));
+    EXPECT_FALSE(paste_ends_within(1));
     worker_->offers_unavailable();
     ASSERT_TRUE(paste_ends_within(5));
 }

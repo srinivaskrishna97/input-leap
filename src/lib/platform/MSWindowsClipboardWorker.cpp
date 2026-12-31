@@ -42,6 +42,7 @@ const wchar_t* const kClipboardWorkerClassName = L"InputLeapClipboardWorker";
 // posted to the worker window
 const UINT kClipboardWorkerMsgCommands = WM_APP + 1;
 const UINT kClipboardWorkerMsgCapture = WM_APP + 2;
+const UINT kClipboardWorkerMsgRemoveFiles = WM_APP + 3;
 
 // timer identifiers
 const UINT_PTR kClipboardWorkerCaptureTimer = 1;
@@ -246,6 +247,10 @@ LRESULT MSWindowsClipboardWorker::handle_message(UINT msg, WPARAM wparam, LPARAM
         capture_retries_ = 0;
         empty_capture_waits_ = 0;
         schedule_capture(kClipboardCaptureDelayMs);
+        return 0;
+
+    case kClipboardWorkerMsgRemoveFiles:
+        remove_abandoned_files();
         return 0;
 
     case WM_TIMER:
@@ -486,6 +491,12 @@ void MSWindowsClipboardWorker::offer(const ClipboardOffer& offer)
             fetch_.stream.reset();
             offer_cv_.notify_all();
         }
+        if (!commands_.empty() && commands_.back().kind == Command::Kind::Offer &&
+            commands_.back().offer == offer) {
+            // every copy is offered for both InputLeap clipboards. the first offer still waits
+            // to be put on the clipboard, maybe with the data, which is not sent again.
+            return;
+        }
     }
 
     Command command;
@@ -530,7 +541,8 @@ bool MSWindowsClipboardWorker::deliver(const MarshalledClipboardPtr& data)
 void MSWindowsClipboardWorker::offer_unavailable(const ClipboardOffer& offer)
 {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (offer_.active && offer_.offer.hash == offer.hash) {
+    // an answer that comes after the paste has given up must not make later ones fail
+    if (offer_.active && offer_.requested && offer_.offer.hash == offer.hash) {
         offer_.unavailable = true;
         offer_cv_.notify_all();
     }
@@ -835,6 +847,10 @@ void MSWindowsClipboardWorker::file_chunk(const ClipboardFileChunkInfo& chunk)
 
         // a file of the contents being pasted
         const ClipboardFileEntry& entry = fetch_.list.entries()[fetch_.current];
+        if (fetch_.received == 0 && chunk.offset != 0 && !chunk.unavailable) {
+            // left over from an earlier paste that gave up. the file is sent again from the start.
+            return;
+        }
         if (chunk.unavailable) {
             LOG_WARN("the file \"%s\" from another screen is not available", entry.path.c_str());
             finish_file_fetch(false);
@@ -1043,11 +1059,25 @@ void MSWindowsClipboardWorker::finish_file_fetch(bool ok)
         LOG_INFO("received %s from another screen", describe_clipboard_files(fetch_.list).c_str());
     }
     else {
-        std::error_code ec;
-        fs::remove_all(fetch_.directory, ec);
+        // removing what has arrived can take long, and this may be the main thread
+        abandoned_directories_.push_back(fetch_.directory);
+        post(kClipboardWorkerMsgRemoveFiles);
         offer_.unavailable = true;
     }
     offer_cv_.notify_all();
+}
+
+void MSWindowsClipboardWorker::remove_abandoned_files()
+{
+    std::vector<fs::path> directories;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        directories.swap(abandoned_directories_);
+    }
+    for (const auto& directory : directories) {
+        std::error_code ec;
+        fs::remove_all(directory, ec);
+    }
 }
 
 MarshalledClipboardPtr MSWindowsClipboardWorker::wait_for_offer_data(bool want_files)
@@ -1156,7 +1186,7 @@ MSWindowsClipboardWorker::wait_for_offer_files(std::unique_lock<std::mutex>& loc
     }
     if (offer_.active && offer_.offer == offer) {
         if (offer_.fetching_files) {
-            // removes the part that has arrived
+            // also gets rid of the part that has arrived
             finish_file_fetch(false);
         }
         // allow a later paste to try again
