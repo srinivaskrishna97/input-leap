@@ -84,3 +84,30 @@ jobs:
           name: windows-binaries-preview
           path: .\build\input-leap-install
           if-no-files-found: error
+
+      # recreates pastes of contents that never arrive, which takes a real Windows clipboard.
+      # comes last, so that the installer can be downloaded even if a test fails.
+      - name: Run the clipboard tests
+        timeout-minutes: 10
+        run: |
+          $tests = Get-ChildItem -Path .\build -Recurse -Filter unittests.exe | Select-Object -First 1
+          if (-not $tests) {
+            "::error::unittests.exe was not built"
+            exit 1
+          }
+
+          # newer versions of PowerShell may stop here if a test fails, before it is reported
+          $PSNativeCommandUseErrorActionPreference = $false
+          & $tests.FullName '--gtest_filter=MSWindowsClipboardWorkerTests.*:ServerClipboardTests.*' 2>&1 | Tee-Object -FilePath tests.log
+          $code = $LASTEXITCODE
+
+          # the job logs need a login to read, so show the outcome as annotations
+          $lines = Get-Content tests.log | ForEach-Object { $_ -replace '%', '%25' }
+          $results = @($lines -match '^\[ +(OK|PASSED|FAILED) +\]')
+          "::notice title=Clipboard tests::" + ($results -join '%0A')
+          if ($code -ne 0 -or @($results -match '^\[ +PASSED +\] [1-9]').Count -eq 0) {
+            $report = @($lines -notmatch '^\[\d{4}-') | Select-Object -First 200
+            "::error title=Clipboard tests failed with exit code ${code}::" + ($report -join '%0A')
+            "::error title=End of the log::" + (@($lines | Select-Object -Last 100) -join '%0A')
+            exit 1
+          }

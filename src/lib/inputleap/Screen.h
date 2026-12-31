@@ -360,14 +360,14 @@ public:
     /*!
     See IPlatformScreen::getClipboardFile().
     */
-    bool getClipboardFile(std::uint64_t hash, std::uint32_t index, fs::path& path,
-                          std::uint64_t& size) const;
+    virtual bool getClipboardFile(std::uint64_t hash, std::uint32_t index, fs::path& path,
+                                  std::uint64_t& size) const;
 
     //! Receive a piece of a shared file
     /*!
     See IPlatformScreen::clipboardFileChunk().
     */
-    void clipboardFileChunk(const ClipboardFileChunkInfo& chunk);
+    virtual void clipboardFileChunk(const ClipboardFileChunkInfo& chunk);
 
     IPlatformScreen* getPlatformScreen() { return m_screen.get(); }
 

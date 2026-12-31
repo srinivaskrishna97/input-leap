@@ -248,6 +248,9 @@ MSWindowsScreen::enable()
     // something is copied here
     m_ownClipboard = true;
 
+    // contents offered by other screens can be requested from now on
+    m_clipboardWorker->offers_available();
+
     // capture the current clipboard so that it is ready when it needs to be sent
     m_clipboardWorker->poll();
 

@@ -114,6 +114,16 @@ const ULONG_PTR kClipboardFileListMagic = 0x494C4650; // "ILFP"
 const int kClipboardRenderTimeoutSeconds = 30;
 const std::uint64_t kClipboardRenderBytesPerSecond = 512 * 1024;
 
+// How long it waits for the next piece of a file that is arriving. A connection that is silent for
+// this long counts as lost, so by then nobody is sending the file anymore.
+const int kClipboardFileStallSeconds = 15;
+
+std::chrono::seconds clipboard_render_timeout(std::uint64_t size)
+{
+    return std::chrono::seconds(kClipboardRenderTimeoutSeconds +
+                                static_cast<long long>(size / kClipboardRenderBytesPerSecond));
+}
+
 std::once_flag g_clipboard_worker_class_once;
 ATOM g_clipboard_worker_class = 0;
 
@@ -147,6 +157,9 @@ MSWindowsClipboardWorker::MSWindowsClipboardWorker(IEventQueue* events) :
 
 MSWindowsClipboardWorker::~MSWindowsClipboardWorker()
 {
+    // the thread cannot end while a paste waits
+    offers_unavailable();
+
     if (window_ != nullptr) {
         PostMessageW(window_, WM_CLOSE, 0, 0);
     }
@@ -487,6 +500,7 @@ bool MSWindowsClipboardWorker::deliver(const MarshalledClipboardPtr& data)
         return false;
     }
     std::lock_guard<std::mutex> lock(mutex_);
+    bool wanted = false;
 
     // The data often arrives right after the offer, before the worker has put the offer on the
     // clipboard. It then goes with the offer, as applying it instead would replace the offer.
@@ -494,18 +508,23 @@ bool MSWindowsClipboardWorker::deliver(const MarshalledClipboardPtr& data)
         Command& latest = commands_.back();
         if (latest.kind == Command::Kind::Offer && latest.offer.describes(*data)) {
             latest.data = data;
-            LOG_DEBUG("received offered clipboard data, size=%zu", data->size());
-            return true;
+            wanted = true;
         }
     }
 
-    if (!offer_.active || !offer_.offer.describes(*data)) {
-        return false;
+    // The same contents are offered for both InputLeap clipboards, so the offer that is on the
+    // clipboard already may need the data as well. A paste may be waiting for it there, and the
+    // worker does not get to the offer that is still queued before that paste is over.
+    if (offer_.active && offer_.offer.describes(*data)) {
+        offer_.data = data;
+        offer_cv_.notify_all();
+        wanted = true;
     }
-    offer_.data = data;
-    offer_cv_.notify_all();
-    LOG_DEBUG("received offered clipboard data, size=%zu", data->size());
-    return true;
+
+    if (wanted) {
+        LOG_DEBUG("received offered clipboard data, size=%zu", data->size());
+    }
+    return wanted;
 }
 
 void MSWindowsClipboardWorker::offer_unavailable(const ClipboardOffer& offer)
@@ -523,11 +542,17 @@ void MSWindowsClipboardWorker::discard_updates()
     commands_.clear();
 }
 
+void MSWindowsClipboardWorker::offers_available()
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    offers_available_ = true;
+}
+
 void MSWindowsClipboardWorker::offers_unavailable()
 {
     std::lock_guard<std::mutex> lock(mutex_);
 
-    // offers that still wait to be put on the clipboard would only make pastes wait in vain
+    // offers that still wait to be put on the clipboard could not be kept
     commands_.erase(std::remove_if(commands_.begin(), commands_.end(),
                                    [](const Command& command) {
                                        return command.kind == Command::Kind::Offer &&
@@ -535,10 +560,9 @@ void MSWindowsClipboardWorker::offers_unavailable()
                                    }),
                     commands_.end());
 
-    if (offer_.active && !offer_.data) {
-        offer_.unavailable = true;
-        offer_cv_.notify_all();
-    }
+    // ends a wait for data or files
+    offers_available_ = false;
+    offer_cv_.notify_all();
 }
 
 bool MSWindowsClipboardWorker::clipboard_locked() const
@@ -665,6 +689,8 @@ bool MSWindowsClipboardWorker::offer_now(const ClipboardOffer& offer,
         // the same contents are often offered for both InputLeap clipboards
         std::lock_guard<std::mutex> lock(mutex_);
         if (offer_.active && offer_.offer == offer && GetClipboardOwner() == window_) {
+            // the other screen has the contents, even if it could not provide them before
+            offer_.unavailable = false;
             if (data && !offer_.data) {
                 offer_.data = data;
                 offer_cv_.notify_all();
@@ -823,6 +849,7 @@ void MSWindowsClipboardWorker::file_chunk(const ClipboardFileChunkInfo& chunk)
         else {
             fetch_.received += chunk.data.size();
             fetch_.total_received += chunk.data.size();
+            fetch_.last_arrival = std::chrono::steady_clock::now();
             if (chunk.complete) {
                 if (fetch_.received != entry.size) {
                     LOG_WARN("the file \"%s\" from another screen arrived incomplete",
@@ -921,6 +948,11 @@ bool MSWindowsClipboardWorker::start_file_fetch(std::uint64_t hash, const std::s
         offer_.files_ready = true;
         return false;
     }
+    if (!offers_available_ || offer_outdated()) {
+        // nobody would send the files, or nobody needs them anymore
+        offer_.unavailable = true;
+        return false;
+    }
 
     fetch_.hash = hash;
     fetch_.listing = listing;
@@ -949,6 +981,7 @@ bool MSWindowsClipboardWorker::start_file_fetch(std::uint64_t hash, const std::s
 
     fetch_.active = true;
     offer_.fetching_files = true;
+    offer_.unavailable = false;
     LOG_INFO("fetching %s from another screen, %llu bytes",
              describe_clipboard_files(fetch_.list).c_str(),
              static_cast<unsigned long long>(fetch_.list.total_size()));
@@ -979,6 +1012,7 @@ bool MSWindowsClipboardWorker::request_next_file(ClipboardFileRequestInfo& reque
         }
         fetch_.current = index;
         fetch_.received = 0;
+        fetch_.last_arrival = std::chrono::steady_clock::now();
         fetch_.stream = std::move(stream);
 
         request.id = kClipboardClipboard;
@@ -1019,12 +1053,15 @@ void MSWindowsClipboardWorker::finish_file_fetch(bool ok)
 MarshalledClipboardPtr MSWindowsClipboardWorker::wait_for_offer_data(bool want_files)
 {
     std::unique_lock<std::mutex> lock(mutex_);
-    if (!offer_.active || offer_.unavailable) {
+    if (!offer_.active) {
         return nullptr;
     }
 
     const ClipboardOffer offer = offer_.offer;
     if (!offer_.data) {
+        if (offer_.unavailable || !offers_available_) {
+            return nullptr;
+        }
         if (!offer_.requested) {
             offer_.requested = true;
             lock.unlock();
@@ -1034,12 +1071,10 @@ MarshalledClipboardPtr MSWindowsClipboardWorker::wait_for_offer_data(bool want_f
             lock.lock();
         }
 
-        auto timeout = std::chrono::seconds(
-            kClipboardRenderTimeoutSeconds +
-            static_cast<long long>(offer.size / kClipboardRenderBytesPerSecond));
-        bool done = offer_cv_.wait_for(lock, timeout,
+        bool done = offer_cv_.wait_for(lock, clipboard_render_timeout(offer.size),
                                        [this, &offer]() {
-            return !offer_.active || offer_.offer != offer || offer_.data || offer_.unavailable;
+            return !offer_.active || offer_.offer != offer || offer_.data ||
+                   offer_.unavailable || !offers_available_;
         });
 
         if (!(offer_.active && offer_.offer == offer && offer_.data)) {
@@ -1057,8 +1092,26 @@ MarshalledClipboardPtr MSWindowsClipboardWorker::wait_for_offer_data(bool want_f
     if (!want_files || offer_.files_ready) {
         return offer_.data;
     }
+    return wait_for_offer_files(lock);
+}
 
+bool MSWindowsClipboardWorker::offer_outdated() const
+{
+    // note -- mutex_ must be locked on entry
+    // every update replaces the contents of the whole clipboard, unless it offers the same ones
+    if (commands_.empty()) {
+        return false;
+    }
+    const Command& latest = commands_.back();
+    return latest.kind != Command::Kind::Offer || latest.offer != offer_.offer;
+}
+
+MarshalledClipboardPtr
+MSWindowsClipboardWorker::wait_for_offer_files(std::unique_lock<std::mutex>& lock)
+{
+    // note -- lock holds mutex_, and the data of the offer has arrived
     // the files that the contents list are fetched before the paste completes
+    const ClipboardOffer offer = offer_.offer;
     if (!offer_.fetching_files) {
         std::string listing = files_of(offer_.data);
         if (listing.empty()) {
@@ -1073,13 +1126,28 @@ MarshalledClipboardPtr MSWindowsClipboardWorker::wait_for_offer_data(bool want_f
             lock.lock();
         }
     }
-    auto timeout = std::chrono::seconds(
-        kClipboardRenderTimeoutSeconds +
-        static_cast<long long>(fetch_.list.total_size() / kClipboardRenderBytesPerSecond));
-    bool done = offer_cv_.wait_for(lock, timeout, [this, &offer]() {
+
+    // Large files take long, but as long as somebody sends them something keeps arriving. The
+    // other screen stops without a word when it offers something else, for example.
+    auto over = [this, &offer]() {
         return !offer_.active || offer_.offer != offer || offer_.files_ready ||
-               offer_.unavailable;
-    });
+               offer_.unavailable || !offers_available_;
+    };
+    bool done = over();
+    while (!done) {
+        auto limit = std::chrono::seconds(kClipboardFileStallSeconds);
+        if (fetch_.received == 0 && fetch_.current < fetch_.list.entries().size()) {
+            // the first piece may take longer: the server gets a file of a third screen whole
+            // before it sends it
+            limit = clipboard_render_timeout(fetch_.list.entries()[fetch_.current].size);
+        }
+        auto deadline = fetch_.last_arrival + limit;
+        if (std::chrono::steady_clock::now() >= deadline) {
+            break;
+        }
+        done = offer_cv_.wait_until(lock, deadline, over);
+    }
+
     if (offer_.active && offer_.offer == offer && offer_.files_ready) {
         return offer_.data;
     }
@@ -1087,10 +1155,11 @@ MarshalledClipboardPtr MSWindowsClipboardWorker::wait_for_offer_data(bool want_f
         LOG_WARN("timed out waiting for the files from another screen");
     }
     if (offer_.active && offer_.offer == offer) {
+        if (offer_.fetching_files) {
+            // removes the part that has arrived
+            finish_file_fetch(false);
+        }
         // allow a later paste to try again
-        fetch_.active = false;
-        fetch_.stream.reset();
-        offer_.fetching_files = false;
         offer_.unavailable = false;
     }
     return nullptr;

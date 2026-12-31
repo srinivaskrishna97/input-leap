@@ -1263,6 +1263,10 @@ void Server::handle_clipboard_offered(const Event& event, BaseClientProxy* clien
         return;
     }
 
+    // a client that offers contents stops whatever it was still sending as that clipboard, see
+    // ServerProxy::onClipboardOffered()
+    failClipboardFileRequests(client, info.id);
+
     if (m_clipboards[info.id].m_clipboardOwner != getName(client)) {
         LOG_DEBUG("ignored screen \"%s\" offer of clipboard %d (not the owner)",
                   getName(client).c_str(), info.id);
@@ -1360,10 +1364,12 @@ void Server::onClipboardFileRequested(BaseClientProxy* requester,
     }
 
     // the file is served from this computer when it is here: shared from here, or already
-    // fetched from the owner
+    // fetched from the owner. a paste on this computer always gets it from the owner, because
+    // it takes the pieces as they arrive and nothing would hand it a copy kept for others
     fs::path path;
     std::uint64_t size = 0;
-    if (m_screen->getClipboardFile(request.hash, request.index, path, size) &&
+    if (requester != m_primaryClient &&
+        m_screen->getClipboardFile(request.hash, request.index, path, size) &&
         request.offset <= size) {
         requester->provideClipboardFile(request.id, request, path, size);
         return;
@@ -1383,8 +1389,9 @@ void Server::onClipboardFileRequested(BaseClientProxy* requester,
             forward.m_waiting.end()) {
         forward.m_waiting.push_back(requester);
     }
-    if (!forward.m_requested) {
-        forward.m_requested = true;
+    // a paste on this computer asks again only if it gave up on the file before
+    if (forward.m_owner != owner || requester == m_primaryClient) {
+        forward.m_owner = owner;
         ClipboardFileRequestInfo whole = request;
         whole.offset = 0;
         LOG_DEBUG("fetching shared file %u from \"%s\"", request.index, getName(owner).c_str());
@@ -1398,8 +1405,11 @@ void Server::handle_clipboard_file_chunk(const Event& event, BaseClientProxy* cl
     if (m_clientSet.count(client) == 0) {
         return;
     }
-    const auto& chunk = event.get_data_as<ClipboardFileChunkInfo>();
+    onClipboardFileChunk(event.get_data_as<ClipboardFileChunkInfo>());
+}
 
+void Server::onClipboardFileChunk(const ClipboardFileChunkInfo& chunk)
+{
     // this computer keeps the file, for its own paste and for other clients
     m_screen->clipboardFileChunk(chunk);
 
@@ -1864,11 +1874,16 @@ void Server::onClipboardDataRequested(BaseClientProxy* requester, ClipboardID id
     }
 
     // the owner has only offered the contents, so they have to be fetched first
+    if (!fetchClipboard(id)) {
+        LOG_DEBUG("clipboard %d requested by \"%s\" cannot be fetched from \"%s\"", id,
+                  getName(requester).c_str(), clipboard.m_clipboardOwner.c_str());
+        requester->provideClipboardUnavailable(id, offer);
+        return;
+    }
     if (std::find(clipboard.m_waiting.begin(), clipboard.m_waiting.end(), requester) ==
             clipboard.m_waiting.end()) {
         clipboard.m_waiting.push_back(requester);
     }
-    fetchClipboard(id);
 }
 
 void Server::sendClipboard(BaseClientProxy* screen, ClipboardID id)
@@ -1903,27 +1918,28 @@ void Server::sendClipboard(BaseClientProxy* screen, ClipboardID id)
     }
 }
 
-void Server::fetchClipboard(ClipboardID id)
+bool Server::fetchClipboard(ClipboardID id)
 {
     ClipboardInfo& clipboard = m_clipboards[id];
     if (clipboard.m_clipboardData || clipboard.m_requestedFromOwner) {
-        return;
+        return true;
     }
 
     auto index = m_clients.find(clipboard.m_clipboardOwner);
     if (index == m_clients.end()) {
-        return;
+        return false;
     }
 
     // owners that cannot be asked send the contents when the cursor leaves them
     BaseClientProxy* owner = index->second;
     if (owner == m_primaryClient || !owner->supportsClipboardOffers()) {
-        return;
+        return false;
     }
 
     LOG_DEBUG("fetching clipboard %d from \"%s\"", id, clipboard.m_clipboardOwner.c_str());
     clipboard.m_requestedFromOwner = true;
     owner->requestClipboardData(id, clipboard.m_clipboardOffer);
+    return true;
 }
 
 void Server::serveClipboardRequests(ClipboardID id)
@@ -1952,6 +1968,27 @@ void Server::failClipboardRequests(ClipboardID id)
         if (m_clientSet.count(screen) != 0) {
             screen->provideClipboardUnavailable(id, clipboard.m_clipboardOffer);
         }
+    }
+}
+
+void Server::failClipboardFileRequests(BaseClientProxy* owner, ClipboardID id)
+{
+    // answering a request changes the list, so collect them first
+    std::vector<ClipboardFileChunkInfo> lost;
+    for (const auto& forward : m_fileForwards) {
+        if (forward.second.m_owner == owner &&
+            (id == kClipboardEnd || forward.second.m_id == id)) {
+            ClipboardFileChunkInfo chunk;
+            chunk.hash = forward.first.first;
+            chunk.index = forward.first.second;
+            chunk.unavailable = true;
+            lost.push_back(chunk);
+        }
+    }
+    for (const auto& chunk : lost) {
+        LOG_DEBUG("shared file %u won't arrive from \"%s\" anymore", chunk.index,
+                  getName(owner).c_str());
+        onClipboardFileChunk(chunk);
     }
 }
 
@@ -2584,6 +2621,7 @@ Server::removeClient(BaseClientProxy* client)
             failClipboardRequests(id);
         }
     }
+    failClipboardFileRequests(client, kClipboardEnd);
 
 	return true;
 }

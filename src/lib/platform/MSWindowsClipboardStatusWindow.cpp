@@ -38,6 +38,9 @@ const UINT_PTR kStatusHideTimer = 2;
 const UINT kStatusShowDelayMs = 500;
 // how long a failure stays on the screen
 const UINT kStatusFailureDisplayMs = 2500;
+// the box goes away if a transfer makes no progress for this long, e.g. because the connection
+// was lost.  it comes back if the transfer continues.
+const UINT kStatusStalledMs = 10000;
 // the box is repainted at most this often
 const std::chrono::milliseconds kStatusPaintInterval(80);
 
@@ -223,6 +226,7 @@ LRESULT MSWindowsClipboardStatusWindow::handle_message(UINT msg, WPARAM wparam, 
             }
         } else if (wparam == kStatusHideTimer) {
             KillTimer(window_, kStatusHideTimer);
+            transfer_active_ = false;
             hide();
         }
         return 0;
@@ -273,6 +277,8 @@ void MSWindowsClipboardStatusWindow::on_update()
             SetTimer(window_, kStatusShowTimer, kStatusShowDelayMs, nullptr);
         }
         shown_ = progress;
+        // starts over with every piece that arrives
+        SetTimer(window_, kStatusHideTimer, kStatusStalledMs, nullptr);
         if (visible_ && now - painted_ >= kStatusPaintInterval) {
             painted_ = now;
             InvalidateRect(window_, nullptr, FALSE);
@@ -282,6 +288,7 @@ void MSWindowsClipboardStatusWindow::on_update()
     case ClipboardTransferProgress::State::Completed:
         transfer_active_ = false;
         KillTimer(window_, kStatusShowTimer);
+        KillTimer(window_, kStatusHideTimer);
         hide();
         break;
 

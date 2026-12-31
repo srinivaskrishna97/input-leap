@@ -70,6 +70,12 @@ paste completes.
 
 Windows denies access to the clipboard while the session is locked. An update that arrives then is
 applied once the session has been unlocked.
+
+The application that pastes is frozen while it waits, and Explorer reads files on the clipboard
+without being asked to. It must therefore never wait for something that is not going to arrive: a
+paste fails right away while there is no connection to the other screens, when the connection is
+lost, and when the other screen cannot provide the contents, and it gives up when a file stops
+arriving.
 */
 class MSWindowsClipboardWorker {
 public:
@@ -132,9 +138,14 @@ public:
     /// Tells the worker that the data of \p offer cannot be obtained.
     void offer_unavailable(const ClipboardOffer& offer);
 
-    /*! Tells the worker that the data of the offered contents cannot be obtained anymore,
-        e.g. because the connection to the other screens has been closed. Pastes then fail
-        right away instead of waiting.
+    /*! Tells the worker that offered contents can be requested from the other screens, because
+        there is a connection to them. Until then pastes of contents that are not here fail.
+    */
+    void offers_available();
+
+    /*! Tells the worker that the data of the offered contents and the files that they list cannot
+        be obtained anymore, e.g. because the connection to the other screens has been closed.
+        Pastes then fail right away instead of waiting.
     */
     void offers_unavailable();
 
@@ -181,6 +192,8 @@ private:
         std::size_t current = 0;        // the entry being received
         std::uint64_t received = 0;     // of the current file
         std::uint64_t total_received = 0;
+        // when the current file was requested, or its latest piece arrived
+        std::chrono::steady_clock::time_point last_arrival;
         std::unique_ptr<std::ofstream> stream;
     };
 
@@ -231,6 +244,8 @@ private:
     void render_format(UINT win32_format);
     void render_all_formats();
     MarshalledClipboardPtr wait_for_offer_data(bool want_files);
+    MarshalledClipboardPtr wait_for_offer_files(std::unique_lock<std::mutex>& lock);
+    bool offer_outdated() const;
     void reset_offer();
 
     IEventQueue* events_;
@@ -260,6 +275,8 @@ private:
     DWORD helper_owned_sequence_ = 0;
     bool capture_pending_ = false;
     OfferState offer_;
+    // whether offered contents can be requested, i.e. there is a connection to other screens
+    bool offers_available_ = false;
 
     // the paths of the files on the clipboard, sent by the GUI, and the clipboard sequence
     // number they belong to

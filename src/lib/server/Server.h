@@ -335,18 +335,24 @@ private:
     void onClipboardAge(BaseClientProxy* sender, ClipboardID id, std::uint32_t age_ms);
     void onClipboardFileRequested(BaseClientProxy* requester,
                                   const ClipboardFileRequestInfo& request);
+    void onClipboardFileChunk(const ClipboardFileChunkInfo& chunk);
     void onClipboardDataRequested(BaseClientProxy* requester, ClipboardID id,
                                   const ClipboardOffer& offer);
 
     // sends the current contents of a clipboard, or an offer of them, to a screen
     void sendClipboard(BaseClientProxy* screen, ClipboardID id);
 
-    // asks the owner of a clipboard for contents that it has only offered
-    void fetchClipboard(ClipboardID id);
+    // asks the owner of a clipboard for contents that it has only offered.  returns false if
+    // they cannot be obtained, e.g. because the owner is not connected anymore
+    bool fetchClipboard(ClipboardID id);
 
     // answers the screens waiting for the contents of a clipboard
     void serveClipboardRequests(ClipboardID id);
     void failClipboardRequests(ClipboardID id);
+
+    // tells the screens waiting for shared files of a client that they won't arrive: those it
+    // was sending as the given clipboard, or all with kClipboardEnd
+    void failClipboardFileRequests(BaseClientProxy* owner, ClipboardID id);
 
     // finds known clipboard contents by their hash
     MarshalledClipboardPtr findClipboardData(std::uint64_t hash) const;
@@ -407,7 +413,8 @@ private:
     // get it from here
     struct ClipboardFileForward {
         ClipboardID m_id = 0;
-        bool m_requested = false;
+        // the client that the file has been requested from
+        BaseClientProxy* m_owner = nullptr;
         std::vector<BaseClientProxy*> m_waiting;
     };
 
