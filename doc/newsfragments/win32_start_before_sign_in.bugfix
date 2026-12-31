@@ -1,0 +1,1 @@
+The Windows service starts InputLeap after a restart of the computer again, before anybody signs in, so that the sign-in screen can be controlled from another computer.

@@ -276,6 +276,26 @@ bool console_user_primary_token(Handle& token)
 
 } // namespace
 
+bool MSWindowsLocalPeer::console_user_present()
+{
+    Handle token;
+    return console_user_primary_token(token);
+}
+
+std::string MSWindowsLocalPeer::profiles_directory()
+{
+    DWORD size = 0;
+    GetProfilesDirectoryW(nullptr, &size);
+    if (size == 0) {
+        return "";
+    }
+    std::vector<wchar_t> buffer(size);
+    if (!GetProfilesDirectoryW(buffer.data(), &size)) {
+        return "";
+    }
+    return to_utf8(buffer.data());
+}
+
 void* MSWindowsLocalPeer::start_as_console_user(const std::string& command_line)
 {
     Handle token;

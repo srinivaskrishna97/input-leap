@@ -42,6 +42,12 @@ public:
     /// The console user's local application data folder, or an empty string if unknown.
     static std::string console_user_local_appdata();
 
+    /// Whether a user is signed in at the console, i.e. it does not show the sign-in screen.
+    static bool console_user_present();
+
+    /// The folder that holds the users' own folders, or an empty string if unknown.
+    static std::string profiles_directory();
+
     /// The folder of the running program.
     static std::string program_directory();
 

@@ -42,8 +42,9 @@ private:
     void foregroundError(const char* message);
     std::string logFilename();
     void handle_ipc_message(const Event& event);
-    // whether the command may be run, with the reason if not
-    bool check_command(const std::string& command, std::string& reason);
+    // whether the command may be run, with the reason if not.  stored tells that it is the one
+    // that was saved for the next start of the service, not one that was just sent.
+    bool check_command(const std::string& command, bool stored, std::string& reason);
     // the log file for the server or client; the default if the given one is not acceptable
     std::string core_log_filename(const std::string& requested);
 

@@ -1126,6 +1126,17 @@ void MSWindowsClipboardWorker::start_helper()
         LOG_WARN("not starting the clipboard helper again, it keeps exiting");
         return;
     }
+    if (!MSWindowsLocalPeer::console_user_present()) {
+        // The service starts this program with the computer, before anybody signs in.
+        // check_helper() tries again until somebody has.
+        if (!helper_waits_for_user_) {
+            LOG_INFO("the clipboard helper will start once a user has signed in");
+            helper_waits_for_user_ = true;
+        }
+        SetTimer(window_, kClipboardWorkerHelperWatchTimer, kClipboardHelperWatchMs, nullptr);
+        return;
+    }
+    helper_waits_for_user_ = false;
     ++helper_starts_;
 
     std::string program = MSWindowsLocalPeer::program_directory() + "\\" +
@@ -1170,6 +1181,10 @@ bool MSWindowsClipboardWorker::helper_running() const
 
 void MSWindowsClipboardWorker::check_helper()
 {
+    if (helper_waits_for_user_) {
+        start_helper();
+        return;
+    }
     if (helper_process_ == nullptr || helper_running()) {
         return;
     }

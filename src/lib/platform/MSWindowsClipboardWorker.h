@@ -270,6 +270,8 @@ private:
     DWORD helper_pid_ = 0;
     HWND helper_window_ = nullptr;
     int helper_starts_ = 0;
+    // whether the helper has not been started because nobody has signed in yet
+    bool helper_waits_for_user_ = false;
     // whether the helper was asked for a capture that has not arrived yet
     bool helper_capture_expected_ = false;
     // the paths of the files listed by a capture, which the helper sends ahead of the capture,

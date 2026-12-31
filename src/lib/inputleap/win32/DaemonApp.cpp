@@ -216,7 +216,7 @@ DaemonApp::mainLoop(bool daemonized)
         std::string command = ARCH->setting("Command");
         bool elevate = ARCH->setting("Elevate") == "1";
         std::string reason;
-        if (command != "" && !check_command(command, reason)) {
+        if (command != "" && !check_command(command, true, reason)) {
             LOG_WARN("not running the last known command: %s", reason.c_str());
             command.clear();
         }
@@ -254,15 +254,24 @@ DaemonApp::foregroundError(const char* message)
     MessageBox(nullptr, message, "InputLeap Service", MB_OK | MB_ICONERROR);
 }
 
-bool DaemonApp::check_command(const std::string& command, std::string& reason)
+bool DaemonApp::check_command(const std::string& command, bool stored, std::string& reason)
 {
     ServiceCommandPolicy policy;
     policy.program_dir = MSWindowsLocalPeer::canonical_path(MSWindowsLocalPeer::program_directory());
     policy.log_dir = MSWindowsLocalPeer::canonical_path(inputleap::DataDirectories::global().u8string());
-    policy.profile_root = MSWindowsLocalPeer::canonical_path(MSWindowsLocalPeer::console_user_local_appdata());
     policy.case_insensitive_paths = true;
     policy.canonical = &MSWindowsLocalPeer::canonical_path;
-    policy.user_can_read = &MSWindowsLocalPeer::console_user_can_read;
+    if (stored && !MSWindowsLocalPeer::console_user_present()) {
+        // The computer has just started and nobody has signed in yet, so there is no user whose
+        // folder and access rights could be checked. They were when the command was sent, and
+        // only administrators can change it since. Running it now, instead of waiting for a
+        // user, lets the sign-in screen be controlled from the other computer.
+        policy.profile_root = MSWindowsLocalPeer::canonical_path(MSWindowsLocalPeer::profiles_directory());
+    }
+    else {
+        policy.profile_root = MSWindowsLocalPeer::canonical_path(MSWindowsLocalPeer::console_user_local_appdata());
+        policy.user_can_read = &MSWindowsLocalPeer::console_user_can_read;
+    }
     if (policy.program_dir.empty() || policy.log_dir.empty()) {
         reason = "the program or log folder cannot be determined";
         return false;
@@ -368,7 +377,7 @@ void DaemonApp::handle_ipc_message(const Event& e)
 
             if (!command.empty()) {
                 std::string reason;
-                if (!check_command(command, reason)) {
+                if (!check_command(command, false, reason)) {
                     LOG_WARN("refused a command: %s", reason.c_str());
                     break;
                 }

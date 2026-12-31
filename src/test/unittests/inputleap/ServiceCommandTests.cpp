@@ -150,6 +150,27 @@ TEST(ServiceCommandTests, keeps_files_in_their_folders)
     EXPECT_FALSE(check_service_command(server + " -c C:/Users/bob/secret.sgc", policy).ok);
 }
 
+TEST(ServiceCommandTests, accepts_the_stored_command_before_anybody_signs_in)
+{
+    // the service does not know the user yet when the computer has just started, so the profile
+    // folder may be any user's and there is nobody to check the configuration file for
+    auto policy = windows_policy();
+    policy.profile_root = "C:\\Users";
+    policy.user_can_read = nullptr;
+    auto server = check_service_command(kServerCommand, policy);
+    EXPECT_TRUE(server.ok) << server.reason;
+    auto client = check_service_command(kClientCommand, policy);
+    EXPECT_TRUE(client.ok) << client.reason;
+
+    // everything else is checked as usual
+    const std::string command = "\"C:/Program Files/InputLeap/input-leaps.exe\" -f";
+    EXPECT_FALSE(check_service_command(command + " --profile-dir C:/Users/alice/AppData/Local/evil",
+                                       policy).ok);
+    EXPECT_FALSE(check_service_command(command + " --log C:/Windows/System32/drivers/etc/hosts",
+                                       policy).ok);
+    EXPECT_FALSE(check_service_command("C:/Users/alice/input-leaps.exe -f", policy).ok);
+}
+
 TEST(ServiceCommandTests, the_client_needs_one_address)
 {
     auto policy = windows_policy();
