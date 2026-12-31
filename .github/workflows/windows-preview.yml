@@ -103,12 +103,20 @@ jobs:
           $code = $LASTEXITCODE
 
           # the job logs need a login to read, so show the outcome as annotations
-          $lines = Get-Content tests.log | ForEach-Object { $_ -replace '%', '%25' }
+          [string[]]$lines = @(Get-Content tests.log | ForEach-Object { $_ -replace '%', '%25' })
           $results = @($lines -match '^\[ +(OK|PASSED|FAILED) +\]')
           "::notice title=Windows tests::" + ($results -join '%0A')
           if ($code -ne 0 -or @($results -match '^\[ +PASSED +\] [1-9]').Count -eq 0) {
-            $report = @($lines -notmatch '^\[\d{4}-') | Select-Object -First 200
-            "::error title=Windows tests failed with exit code ${code}::" + ($report -join '%0A')
-            "::error title=End of the log::" + (@($lines | Select-Object -Last 100) -join '%0A')
+            # only about 4000 characters of an annotation are kept, so leave out what went well
+            function Get-End([string]$text) { $text.Substring([Math]::Max(0, $text.Length - 3900)) }
+            $report = @($lines -notmatch '^\[(\d{4}-| +(RUN|OK) |-)')
+            "::error title=Windows tests failed with exit code ${code}::" + (Get-End ($report -join '%0A'))
+            $failed = @($lines -match '^\[  FAILED  \] \S+ \(\d+ ms\)$' -replace '^\[  FAILED  \] | \(.*', '')
+            foreach ($name in ($failed | Select-Object -First 5)) {
+              $first = [Array]::IndexOf($lines, "[ RUN      ] $name")
+              $last = [Array]::FindIndex($lines, [Predicate[string]]{ $args[0].StartsWith("[  FAILED  ] $name (") })
+              "::error title=Log of ${name}::" + (Get-End ($lines[$first..$last] -join '%0A'))
+            }
+            "::error title=End of the log::" + (Get-End ($lines -join '%0A'))
             exit 1
           }
