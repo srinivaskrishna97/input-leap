@@ -20,6 +20,9 @@
 #include "test/mock/server/MockConfig.h"
 #include "test/mock/server/MockPrimaryClient.h"
 #include "test/global/TestEventQueue.h"
+#include "inputleap/Clipboard.h"
+#include "inputleap/ClipboardData.h"
+#include "inputleap/ClipboardFiles.h"
 #include "inputleap/IClipboard.h"
 #include "server/Server.h"
 
@@ -29,6 +32,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 // An application that pastes contents of another screen is frozen until it gets them or is told
@@ -60,16 +64,47 @@ public:
     }
 };
 
+// a part of a file that somebody waits for won't come
+struct UnavailableFilePart {
+    ClipboardFileRequestInfo request;
+    bool lost = false;
+};
+
+// what a screen gets when something is copied on another one, in order
+struct ClipboardUpdate {
+    ClipboardID id = 0;
+    bool is_offer = false;
+    bool file_parts = false;
+    std::uint64_t hash = 0;
+};
+
 // remembers what a paste on this computer is told
 class ServerClipboardPrimary : public NiceMock<MockPrimaryClient> {
 public:
     int data_unavailable = 0;
     int file_unavailable = 0;
+    std::vector<UnavailableFilePart> parts_unavailable;
+    std::vector<ClipboardUpdate> updates;
+    // what has been copied on this computer
+    MarshalledClipboardPtr contents;
 
     void grabClipboard(ClipboardID) override { }
     void setClipboardDirty(ClipboardID, bool) override { }
     bool supportsClipboardOffers() const override { return true; }
-    void setClipboardOffer(ClipboardID, const ClipboardOffer&) override { }
+    MarshalledClipboardPtr getClipboardData(ClipboardID) const override { return contents; }
+    void setClipboardOffer(ClipboardID id, const ClipboardOffer& offer) override
+    {
+        updates.push_back({id, true, offer.file_parts, offer.hash});
+    }
+    void setClipboardData(ClipboardID id, const MarshalledClipboardPtr& data) override
+    {
+        updates.push_back({id, false, false, data->hash()});
+    }
+    void provideClipboardFilePartUnavailable(const ClipboardFileRequestInfo& request,
+                                             bool lost) override
+    {
+        parts_unavailable.push_back({request, lost});
+    }
     void provideClipboardUnavailable(ClipboardID, const ClipboardOffer&) override
     {
         ++data_unavailable;
@@ -90,9 +125,35 @@ public:
     int files_provided = 0;
     int file_unavailable = 0;
     std::vector<ClipboardFileRequestInfo> file_requests;
+    // the parts of files that it asked for
+    std::vector<std::pair<ClipboardFileRequestInfo, std::string>> parts;
+    std::vector<ClipboardFileRequestInfo> parts_from_disk;
+    std::vector<UnavailableFilePart> parts_unavailable;
+    std::vector<ClipboardUpdate> updates;
+    // what has been copied there
+    MarshalledClipboardPtr contents;
 
     bool supportsClipboardOffers() const override { return true; }
     bool supportsClipboardFiles() const override { return true; }
+    MarshalledClipboardPtr getClipboardData(ClipboardID) const override { return contents; }
+    void setClipboardOffer(ClipboardID id, const ClipboardOffer& offer) override
+    {
+        updates.push_back({id, true, offer.file_parts, offer.hash});
+    }
+    void setClipboardData(ClipboardID id, const MarshalledClipboardPtr& data) override
+    {
+        updates.push_back({id, false, false, data->hash()});
+    }
+    void provideClipboardFilePart(const ClipboardFileRequestInfo& request,
+                                  std::string data) override
+    {
+        parts.emplace_back(request, std::move(data));
+    }
+    void provideClipboardFilePartUnavailable(const ClipboardFileRequestInfo& request,
+                                             bool lost) override
+    {
+        parts_unavailable.push_back({request, lost});
+    }
     void requestClipboardData(ClipboardID, const ClipboardOffer&) override { ++data_requests; }
     void provideClipboardUnavailable(ClipboardID, const ClipboardOffer&) override
     {
@@ -102,10 +163,15 @@ public:
     {
         file_requests.push_back(request);
     }
-    void provideClipboardFile(ClipboardID, const ClipboardFileRequestInfo&, const fs::path&,
-                              std::uint64_t) override
+    void provideClipboardFile(ClipboardID, const ClipboardFileRequestInfo& request,
+                              const fs::path&, std::uint64_t) override
     {
-        ++files_provided;
+        if (request.length != 0) {
+            parts_from_disk.push_back(request);
+        }
+        else {
+            ++files_provided;
+        }
     }
     void provideClipboardFileUnavailable(ClipboardID, std::uint64_t, std::uint32_t) override
     {
@@ -159,6 +225,7 @@ public:
 
     ~ServerClipboardTests() override
     {
+        server_->setActive(&primary_);
         while (!clients_.empty()) {
             disconnect(clients_.back());
         }
@@ -182,7 +249,15 @@ public:
     }
 
     // files are copied on the client, which offers them when the cursor leaves it
-    void copy_files(ServerClipboardClient* client, std::uint64_t hash)
+    void copy_files(ServerClipboardClient* client, std::uint64_t hash, bool file_parts = false)
+    {
+        grab(client);
+        for (ClipboardID id = 0; id < kClipboardEnd; ++id) {
+            offer_files(client, id, hash, file_parts);
+        }
+    }
+
+    void grab(ServerClipboardClient* client)
     {
         for (ClipboardID id = 0; id < kClipboardEnd; ++id) {
             IScreen::ClipboardInfo grab;
@@ -190,14 +265,14 @@ public:
             grab.m_sequenceNumber = 0;
             send(EventType::CLIPBOARD_GRABBED, client, grab);
         }
-        for (ClipboardID id = 0; id < kClipboardEnd; ++id) {
-            offer_files(client, id, hash);
-        }
     }
 
-    void offer_files(ServerClipboardClient* client, ClipboardID id, std::uint64_t hash)
+    void offer_files(ServerClipboardClient* client, ClipboardID id, std::uint64_t hash,
+                     bool file_parts = false)
     {
-        send(EventType::CLIPBOARD_OFFERED, client, offer_info(id, hash));
+        auto info = offer_info(id, hash);
+        info.offer.file_parts = file_parts;
+        send(EventType::CLIPBOARD_OFFERED, client, info);
     }
 
     // an application pastes: the list of the files is needed first, then each file
@@ -213,6 +288,64 @@ public:
         request.hash = hash;
         request.index = index;
         send(EventType::CLIPBOARD_FILE_REQUESTED, where, request);
+    }
+
+    // like Explorer does, which reads the files while it pastes them
+    void paste_part(const BaseClientProxy* where, std::uint64_t hash, std::uint32_t index,
+                    std::uint64_t offset, std::uint32_t length)
+    {
+        ClipboardFileRequestInfo request;
+        request.id = kClipboardClipboard;
+        request.hash = hash;
+        request.index = index;
+        request.offset = offset;
+        request.length = length;
+        send(EventType::CLIPBOARD_FILE_REQUESTED, where, request);
+    }
+
+    // a part of a file arrives from the client that has the file: in pieces, and then the end
+    void send_part(ServerClipboardClient* from, std::uint64_t hash, std::uint32_t index,
+                   std::uint64_t offset, const std::string& data)
+    {
+        ClipboardFileChunkInfo chunk;
+        chunk.hash = hash;
+        chunk.index = index;
+        chunk.part = true;
+        const std::size_t half = data.size() / 2;
+        chunk.offset = offset;
+        chunk.data = data.substr(0, half);
+        send(EventType::CLIPBOARD_FILE_CHUNK, from, chunk);
+        chunk.offset = offset + half;
+        chunk.data = data.substr(half);
+        send(EventType::CLIPBOARD_FILE_CHUNK, from, chunk);
+        chunk.offset = offset + data.size();
+        chunk.data.clear();
+        chunk.complete = true;
+        send(EventType::CLIPBOARD_FILE_CHUNK, from, chunk);
+    }
+
+    void refuse_part(ServerClipboardClient* from, std::uint64_t hash, std::uint32_t index,
+                     std::uint64_t offset)
+    {
+        ClipboardFileChunkInfo chunk;
+        chunk.hash = hash;
+        chunk.index = index;
+        chunk.offset = offset;
+        chunk.part = true;
+        chunk.unavailable = true;
+        send(EventType::CLIPBOARD_FILE_CHUNK, from, chunk);
+    }
+
+    static MarshalledClipboardPtr list_of_files()
+    {
+        ClipboardFileList::Builder builder;
+        EXPECT_TRUE(builder.add_file_size("large.bin", 5000000000ull));
+        Clipboard clipboard;
+        clipboard.open(0);
+        clipboard.clear();
+        clipboard.add(IClipboard::kFiles, builder.finish_listing());
+        clipboard.close();
+        return marshall_clipboard(clipboard);
     }
 
     static ClipboardOfferInfo offer_info(ClipboardID id, std::uint64_t hash)
@@ -357,6 +490,272 @@ TEST_F(ServerClipboardTests, paste_on_the_server_gets_a_file_kept_for_others_fro
     screen_.chunks.clear();
     paste_file(&primary_, 1234, 0);
     EXPECT_EQ(primary_.file_unavailable, 1);
+}
+
+TEST_F(ServerClipboardTests, part_of_a_file_comes_from_the_client_that_shares_it)
+{
+    auto* laptop = connect("laptop");
+    copy_files(laptop, 1234, true);
+
+    paste_part(&primary_, 1234, 3, 5000, 6);
+    ASSERT_EQ(laptop->file_requests.size(), 1u);
+    EXPECT_EQ(laptop->file_requests[0].hash, 1234u);
+    EXPECT_EQ(laptop->file_requests[0].index, 3u);
+    EXPECT_EQ(laptop->file_requests[0].offset, 5000u);
+    EXPECT_EQ(laptop->file_requests[0].length, 6u);
+
+    // a paste on this computer gets the pieces as they arrive
+    send_part(laptop, 1234, 3, 5000, "abcdef");
+    ASSERT_EQ(screen_.chunks.size(), 3u);
+    EXPECT_EQ(screen_.chunks[0].offset, 5000u);
+    EXPECT_EQ(screen_.chunks[0].data, "abc");
+    EXPECT_TRUE(screen_.chunks[0].part);
+    EXPECT_FALSE(screen_.chunks[0].complete);
+    EXPECT_EQ(screen_.chunks[1].offset, 5003u);
+    EXPECT_EQ(screen_.chunks[1].data, "def");
+    EXPECT_TRUE(screen_.chunks[2].complete);
+
+    // nobody has asked for more
+    send_part(laptop, 1234, 3, 5000, "abcdef");
+    EXPECT_EQ(screen_.chunks.size(), 3u);
+}
+
+TEST_F(ServerClipboardTests, parts_of_a_file_are_passed_on_to_the_clients_that_want_them)
+{
+    auto* laptop = connect("laptop");
+    auto* tablet = connect("tablet");
+    auto* phone = connect("phone");
+    copy_files(laptop, 1234, true);
+
+    // one part begins where the other one ends, and two clients paste the same file
+    paste_part(tablet, 1234, 0, 0, 4);
+    paste_part(phone, 1234, 0, 0, 4);
+    paste_part(tablet, 1234, 0, 4, 4);
+    ASSERT_EQ(laptop->file_requests.size(), 3u);
+
+    send_part(laptop, 1234, 0, 0, "abcd");
+    ASSERT_EQ(tablet->parts.size(), 1u);
+    EXPECT_EQ(tablet->parts[0].first.offset, 0u);
+    EXPECT_EQ(tablet->parts[0].first.length, 4u);
+    EXPECT_EQ(tablet->parts[0].second, "abcd");
+    EXPECT_TRUE(phone->parts.empty());
+
+    send_part(laptop, 1234, 0, 0, "abcd");
+    ASSERT_EQ(phone->parts.size(), 1u);
+    EXPECT_EQ(phone->parts[0].second, "abcd");
+
+    send_part(laptop, 1234, 0, 4, "efgh");
+    ASSERT_EQ(tablet->parts.size(), 2u);
+    EXPECT_EQ(tablet->parts[1].first.offset, 4u);
+    EXPECT_EQ(tablet->parts[1].second, "efgh");
+    EXPECT_EQ(phone->parts.size(), 1u);
+    EXPECT_TRUE(screen_.chunks.empty());
+}
+
+TEST_F(ServerClipboardTests, parts_of_files_on_this_computer_are_read_from_disk)
+{
+    auto* laptop = connect("laptop");
+    auto* tablet = connect("tablet");
+    screen_.has_kept_file = true; // of 10 bytes
+    paste_part(tablet, 1234, 0, 2, 8);
+    ASSERT_EQ(tablet->parts_from_disk.size(), 1u);
+    EXPECT_EQ(tablet->parts_from_disk[0].offset, 2u);
+    EXPECT_EQ(tablet->parts_from_disk[0].length, 8u);
+    EXPECT_TRUE(tablet->parts_unavailable.empty());
+
+    // the file has become shorter since it was copied
+    paste_part(tablet, 1234, 0, 3, 8);
+    paste_part(tablet, 1234, 0, 11, 1);
+    EXPECT_EQ(tablet->parts_from_disk.size(), 1u);
+    ASSERT_EQ(tablet->parts_unavailable.size(), 2u);
+    EXPECT_EQ(tablet->parts_unavailable[0].request.offset, 3u);
+    EXPECT_FALSE(tablet->parts_unavailable[0].lost);
+    EXPECT_TRUE(laptop->file_requests.empty());
+}
+
+TEST_F(ServerClipboardTests, waiting_part_is_told_that_the_owner_has_disconnected)
+{
+    auto* laptop = connect("laptop");
+    auto* tablet = connect("tablet");
+    copy_files(laptop, 1234, true);
+    paste_part(&primary_, 1234, 3, 100, 10);
+    paste_part(tablet, 1234, 4, 200, 10);
+    EXPECT_TRUE(primary_.parts_unavailable.empty());
+    EXPECT_TRUE(tablet->parts_unavailable.empty());
+
+    disconnect(laptop);
+    ASSERT_EQ(primary_.parts_unavailable.size(), 1u);
+    EXPECT_EQ(primary_.parts_unavailable[0].request.hash, 1234u);
+    EXPECT_EQ(primary_.parts_unavailable[0].request.index, 3u);
+    EXPECT_EQ(primary_.parts_unavailable[0].request.offset, 100u);
+    EXPECT_TRUE(primary_.parts_unavailable[0].lost);
+    ASSERT_EQ(tablet->parts_unavailable.size(), 1u);
+    EXPECT_EQ(tablet->parts_unavailable[0].request.index, 4u);
+    EXPECT_TRUE(tablet->parts_unavailable[0].lost);
+
+    // the next ones fail at once
+    paste_part(&primary_, 1234, 3, 100, 10);
+    ASSERT_EQ(primary_.parts_unavailable.size(), 2u);
+    EXPECT_TRUE(primary_.parts_unavailable[1].lost);
+
+    // the files can be pasted once the owner is back, also if it has not offered them again
+    laptop = connect("laptop");
+    paste_part(&primary_, 1234, 3, 100, 10);
+    EXPECT_EQ(laptop->file_requests.size(), 1u);
+    EXPECT_EQ(primary_.parts_unavailable.size(), 2u);
+}
+
+TEST_F(ServerClipboardTests, pasting_goes_on_after_something_else_has_been_copied)
+{
+    auto* laptop = connect("laptop");
+    auto* tablet = connect("tablet");
+    copy_files(laptop, 1234, true);
+    paste_part(&primary_, 1234, 0, 0, 4);
+
+    // there, and then on another computer
+    copy_files(laptop, 5678, true);
+    copy_files(tablet, 9999, true);
+    send_part(laptop, 1234, 0, 0, "abcd");
+    EXPECT_EQ(screen_.chunks.size(), 3u);
+    paste_part(&primary_, 1234, 0, 4, 4);
+    ASSERT_EQ(laptop->file_requests.size(), 2u);
+    EXPECT_EQ(laptop->file_requests[1].hash, 1234u);
+    EXPECT_TRUE(tablet->file_requests.empty());
+
+    // each list belongs to the client that has shared it last
+    paste_part(&primary_, 9999, 0, 0, 4);
+    EXPECT_EQ(tablet->file_requests.size(), 1u);
+    copy_files(laptop, 9999, true);
+    paste_part(&primary_, 9999, 0, 0, 4);
+    EXPECT_EQ(tablet->file_requests.size(), 1u);
+    EXPECT_EQ(laptop->file_requests.size(), 3u);
+    EXPECT_TRUE(primary_.parts_unavailable.empty());
+}
+
+TEST_F(ServerClipboardTests, part_that_the_owner_cannot_read_is_not_available)
+{
+    auto* laptop = connect("laptop");
+    auto* tablet = connect("tablet");
+    copy_files(laptop, 1234, true);
+    paste_part(tablet, 1234, 0, 0, 4);
+    paste_part(tablet, 1234, 1, 0, 4);
+    paste_part(&primary_, 1234, 0, 0, 4);
+
+    refuse_part(laptop, 1234, 0, 0);
+    ASSERT_EQ(tablet->parts_unavailable.size(), 1u);
+    EXPECT_EQ(tablet->parts_unavailable[0].request.index, 0u);
+    EXPECT_FALSE(tablet->parts_unavailable[0].lost);
+
+    // the others still come
+    send_part(laptop, 1234, 1, 0, "abcd");
+    ASSERT_EQ(tablet->parts.size(), 1u);
+    EXPECT_EQ(tablet->parts[0].second, "abcd");
+    refuse_part(laptop, 1234, 0, 0);
+    ASSERT_EQ(screen_.chunks.size(), 1u);
+    EXPECT_TRUE(screen_.chunks[0].unavailable);
+    EXPECT_FALSE(screen_.chunks[0].lost);
+}
+
+TEST_F(ServerClipboardTests, part_for_a_client_that_has_gone_is_dropped)
+{
+    auto* laptop = connect("laptop");
+    auto* tablet = connect("tablet");
+    auto* phone = connect("phone");
+    copy_files(laptop, 1234, true);
+    paste_part(tablet, 1234, 0, 0, 4);
+    paste_part(phone, 1234, 0, 0, 4);
+    disconnect(tablet);
+
+    // the first answer belongs to the one that has gone
+    send_part(laptop, 1234, 0, 0, "abcd");
+    EXPECT_TRUE(phone->parts.empty());
+    send_part(laptop, 1234, 0, 0, "abcd");
+    ASSERT_EQ(phone->parts.size(), 1u);
+    EXPECT_EQ(phone->parts[0].second, "abcd");
+}
+
+TEST_F(ServerClipboardTests, parts_are_only_requested_from_clients_that_know_them)
+{
+    // an older version offers files without saying that they can be requested in parts
+    auto* laptop = connect("laptop");
+    copy_files(laptop, 1234);
+    paste_part(&primary_, 1234, 0, 0, 4);
+    EXPECT_TRUE(laptop->file_requests.empty());
+    ASSERT_EQ(primary_.parts_unavailable.size(), 1u);
+    EXPECT_FALSE(primary_.parts_unavailable[0].lost);
+
+    // nobody has shared these
+    paste_part(&primary_, 4321, 0, 0, 4);
+    ASSERT_EQ(primary_.parts_unavailable.size(), 2u);
+    EXPECT_FALSE(primary_.parts_unavailable[1].lost);
+
+    // nor are parts requested that are as large as they like
+    copy_files(laptop, 5678, true);
+    paste_part(&primary_, 5678, 0, 0, kClipboardFilePartMaxSize + 1);
+    EXPECT_TRUE(laptop->file_requests.empty());
+    EXPECT_EQ(primary_.parts_unavailable.size(), 3u);
+    paste_part(&primary_, 5678, 0, 0, kClipboardFilePartMaxSize);
+    EXPECT_EQ(laptop->file_requests.size(), 1u);
+}
+
+TEST_F(ServerClipboardTests, files_of_a_client_are_offered_here_before_their_list)
+{
+    // only the offer tells whether they can be requested in parts
+    auto* laptop = connect("laptop");
+    laptop->contents = list_of_files();
+    const std::uint64_t hash = laptop->contents->hash();
+    grab(laptop);
+    ClipboardOfferInfo info;
+    info.offer = ClipboardOffer::describe(*laptop->contents);
+    info.offer.file_parts = true;
+    info.flags = kClipboardOfferDataFollows;
+    send(EventType::CLIPBOARD_OFFERED, laptop, info);
+    ASSERT_EQ(primary_.updates.size(), 1u);
+    EXPECT_TRUE(primary_.updates[0].is_offer);
+    EXPECT_TRUE(primary_.updates[0].file_parts);
+    EXPECT_EQ(primary_.updates[0].hash, hash);
+
+    IScreen::ClipboardInfo changed;
+    changed.m_id = kClipboardClipboard;
+    changed.m_sequenceNumber = 0;
+    send(EventType::CLIPBOARD_CHANGED, laptop, changed);
+    ASSERT_EQ(primary_.updates.size(), 3u);
+    EXPECT_TRUE(primary_.updates[1].is_offer);
+    EXPECT_TRUE(primary_.updates[1].file_parts);
+    EXPECT_FALSE(primary_.updates[2].is_offer);
+    EXPECT_EQ(primary_.updates[2].hash, hash);
+}
+
+TEST_F(ServerClipboardTests, files_of_this_computer_are_offered_to_a_client_before_their_list)
+{
+    auto* laptop = connect("laptop");
+    server_->setActive(laptop);
+    laptop->updates.clear();
+    primary_.contents = list_of_files();
+    const std::uint64_t hash = primary_.contents->hash();
+
+    IScreen::ClipboardInfo changed;
+    changed.m_id = kClipboardClipboard;
+    changed.m_sequenceNumber = 0;
+    send(EventType::CLIPBOARD_CHANGED, &primary_, changed);
+    ASSERT_EQ(laptop->updates.size(), 2u);
+    EXPECT_TRUE(laptop->updates[0].is_offer);
+    EXPECT_TRUE(laptop->updates[0].file_parts);
+    EXPECT_EQ(laptop->updates[0].hash, hash);
+    EXPECT_FALSE(laptop->updates[1].is_offer);
+    EXPECT_EQ(laptop->updates[1].hash, hash);
+
+    // text needs no offer, as it comes along anyway
+    Clipboard text;
+    text.open(0);
+    text.clear();
+    text.add(IClipboard::kText, "text");
+    text.close();
+    primary_.contents = marshall_clipboard(text);
+    laptop->updates.clear();
+    send(EventType::CLIPBOARD_CHANGED, &primary_, changed);
+    ASSERT_EQ(laptop->updates.size(), 1u);
+    EXPECT_FALSE(laptop->updates[0].is_offer);
 }
 
 } // namespace inputleap

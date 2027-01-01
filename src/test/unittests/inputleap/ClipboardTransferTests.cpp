@@ -288,6 +288,11 @@ TEST(ClipboardOfferTests, describes_contents)
     EXPECT_TRUE(offer.describes(*data));
     EXPECT_FALSE(offer.describes(*make_marshalled_clipboard("other")));
 
+    // how files can be requested says nothing about the contents
+    auto with_parts = offer;
+    with_parts.file_parts = true;
+    EXPECT_TRUE(with_parts == offer);
+
     EXPECT_EQ(ClipboardOffer::describe(*empty_marshalled_clipboard()).formats, 0u);
 }
 

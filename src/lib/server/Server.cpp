@@ -17,6 +17,7 @@
  */
 
 #include "server/Server.h"
+#include "inputleap/ClipboardFiles.h"
 #include "inputleap/IClipboard.h"
 
 #include "server/ClientProxy.h"
@@ -1342,7 +1343,12 @@ void Server::handle_clipboard_file_requested(const Event& event, BaseClientProxy
         return;
     }
     if (!m_enableClipboard || (m_maximumClipboardSize == 0)) {
-        client->provideClipboardFileUnavailable(request.id, request.hash, request.index);
+        if (request.length != 0) {
+            client->provideClipboardFilePartUnavailable(request, false);
+        }
+        else {
+            client->provideClipboardFileUnavailable(request.id, request.hash, request.index);
+        }
         return;
     }
     onClipboardFileRequested(client, request);
@@ -1351,6 +1357,11 @@ void Server::handle_clipboard_file_requested(const Event& event, BaseClientProxy
 void Server::onClipboardFileRequested(BaseClientProxy* requester,
                                       const ClipboardFileRequestInfo& request)
 {
+    if (request.length != 0) {
+        onClipboardFilePartRequested(requester, request);
+        return;
+    }
+
     // the owner of the contents that list the files
     BaseClientProxy* owner = nullptr;
     for (ClipboardID id = 0; id < kClipboardEnd; ++id) {
@@ -1399,13 +1410,110 @@ void Server::onClipboardFileRequested(BaseClientProxy* requester,
     }
 }
 
+void Server::onClipboardFilePartRequested(BaseClientProxy* requester,
+                                          const ClipboardFileRequestInfo& request)
+{
+    // served from this computer if the file is shared from here, or kept here for others
+    fs::path path;
+    std::uint64_t size = 0;
+    if (requester != m_primaryClient &&
+        m_screen->getClipboardFile(request.hash, request.index, path, size)) {
+        if (request.offset > size || request.length > size - request.offset) {
+            // the file has been changed since it was copied
+            requester->provideClipboardFilePartUnavailable(request, false);
+        }
+        else {
+            requester->provideClipboardFile(request.id, request, path, size);
+        }
+        return;
+    }
+
+    // the contents that list the file may have been replaced since the paste began
+    const std::string* shared = m_fileOwners.find(request.hash);
+    BaseClientProxy* owner = nullptr;
+    if (shared != nullptr) {
+        auto index = m_clients.find(*shared);
+        if (index != m_clients.end()) {
+            owner = index->second;
+        }
+    }
+    if (owner == nullptr || owner == m_primaryClient || owner == requester ||
+        !owner->supportsClipboardFiles() || request.length > kClipboardFilePartMaxSize) {
+        // a client that has gone may come back
+        const bool lost = owner == nullptr && shared != nullptr;
+        LOG_DEBUG("shared file %u requested by \"%s\" is not available%s", request.index,
+                  getName(requester).c_str(), lost ? ", its owner is not connected" : "");
+        requester->provideClipboardFilePartUnavailable(request, lost);
+        return;
+    }
+
+    ClipboardFilePart part;
+    part.m_owner = owner;
+    part.m_requester = requester;
+    part.m_request = request;
+    m_fileParts.push_back(std::move(part));
+    owner->requestClipboardFile(request);
+}
+
+void Server::onClipboardFilePartChunk(BaseClientProxy* owner, const ClipboardFileChunkInfo& chunk)
+{
+    // a client answers in the order of the requests, so the first part that fits is the right one.
+    // the last chunk of a part has no data and the offset of the end.
+    auto part = std::find_if(m_fileParts.begin(), m_fileParts.end(),
+                             [&](const ClipboardFilePart& p) {
+        return p.m_owner == owner && p.m_request.hash == chunk.hash &&
+               p.m_request.index == chunk.index && chunk.offset >= p.m_request.offset &&
+               chunk.offset - p.m_request.offset <= p.m_request.length;
+    });
+    if (part == m_fileParts.end()) {
+        return;
+    }
+
+    BaseClientProxy* requester = part->m_requester;
+    if (requester == m_primaryClient) {
+        m_screen->clipboardFileChunk(chunk);
+    }
+    else if (requester != nullptr) {
+        part->m_data += chunk.data;
+        if (chunk.unavailable) {
+            requester->provideClipboardFilePartUnavailable(part->m_request, chunk.lost);
+        }
+        else if (chunk.complete) {
+            requester->provideClipboardFilePart(part->m_request, std::move(part->m_data));
+        }
+    }
+    if (chunk.complete || chunk.unavailable) {
+        m_fileParts.erase(part);
+    }
+}
+
+void Server::rememberFileOwner(const ClipboardOffer& offer, const std::string& name)
+{
+    if ((offer.formats & (1u << IClipboard::kFiles)) == 0) {
+        return;
+    }
+    if (offer.file_parts) {
+        m_fileOwners.put(offer.hash, name);
+    }
+    else {
+        // an older version, which would not understand the request
+        m_fileOwners.erase(offer.hash);
+    }
+}
+
 void Server::handle_clipboard_file_chunk(const Event& event, BaseClientProxy* client)
 {
     // ignore events from unknown clients
     if (m_clientSet.count(client) == 0) {
         return;
     }
-    onClipboardFileChunk(event.get_data_as<ClipboardFileChunkInfo>());
+    const auto& chunk = event.get_data_as<ClipboardFileChunkInfo>();
+    if (chunk.part) {
+        onClipboardFilePartChunk(client, chunk);
+    }
+    else {
+        onClipboardFileChunk(chunk);
+    }
 }
 
 void Server::onClipboardFileChunk(const ClipboardFileChunkInfo& chunk)
@@ -1718,6 +1826,9 @@ void Server::onClipboardChanged(BaseClientProxy* sender, ClipboardID id, std::ui
 		// pastes waiting for previously offered contents won't get them
 		failClipboardRequests(id);
 		clipboard.m_clipboardOffer = ClipboardOffer::describe(*data);
+		// other clients offer the files that they share before they send the list
+		clipboard.m_clipboardOffer.file_parts = sender == m_primaryClient;
+		rememberFileOwner(clipboard.m_clipboardOffer, clipboard.m_clipboardOwner);
 
 		// tell all clients except the sender that the clipboard is dirty.  if the contents had
 		// been offered, the clients were told then.
@@ -1744,7 +1855,7 @@ void Server::onClipboardChanged(BaseClientProxy* sender, ClipboardID id, std::ui
 	}
 
 	// send the new clipboard to the active screen
-	m_active->setClipboardData(id, clipboard.m_clipboardData);
+	sendClipboard(m_active, id);
 }
 
 void Server::onClipboardOffered(BaseClientProxy* sender, const ClipboardOfferInfo& info)
@@ -1764,6 +1875,8 @@ void Server::onClipboardOffered(BaseClientProxy* sender, const ClipboardOfferInf
                  "configured by the server", info.offer.size, m_maximumClipboardSize);
         return;
     }
+
+    rememberFileOwner(info.offer, getName(sender));
 
     bool unchanged = clipboard.m_clipboardData
             ? info.offer.describes(*clipboard.m_clipboardData)
@@ -1903,6 +2016,11 @@ void Server::sendClipboard(BaseClientProxy* screen, ClipboardID id)
     }
 
     if (clipboard.m_clipboardData) {
+        if ((clipboard.m_clipboardOffer.formats & (1u << IClipboard::kFiles)) != 0 &&
+            screen->supportsClipboardOffers() && screen->supportsClipboardFiles()) {
+            // only the offer tells whether the files can be requested in parts
+            screen->setClipboardOffer(id, clipboard.m_clipboardOffer);
+        }
         // the client proxy sends the data in the background so that it does not delay the
         // input that follows
         screen->setClipboardData(id, clipboard.m_clipboardData);
@@ -1992,6 +2110,29 @@ void Server::failClipboardFileRequests(BaseClientProxy* owner, ClipboardID id)
     }
 }
 
+void Server::removeClientFromFileParts(BaseClientProxy* client)
+{
+    // telling a screen may lead to more requests, so collect the lost ones first
+    std::vector<ClipboardFilePart> lost;
+    for (auto part = m_fileParts.begin(); part != m_fileParts.end();) {
+        if (part->m_requester == client) {
+            // the answer still arrives and has to be recognized
+            part->m_requester = nullptr;
+        }
+        if (part->m_owner != client) {
+            ++part;
+            continue;
+        }
+        if (part->m_requester != nullptr) {
+            lost.push_back(std::move(*part));
+        }
+        part = m_fileParts.erase(part);
+    }
+    for (const auto& part : lost) {
+        part.m_requester->provideClipboardFilePartUnavailable(part.m_request, true);
+    }
+}
+
 MarshalledClipboardPtr Server::findClipboardData(std::uint64_t hash) const
 {
     for (ClipboardID id = 0; id < kClipboardEnd; ++id) {
@@ -2004,7 +2145,7 @@ MarshalledClipboardPtr Server::findClipboardData(std::uint64_t hash) const
     for (ClipboardID id = 0; id < kClipboardEnd; ++id) {
         const auto& data = m_clipboards[id].m_clipboardData;
         if (data) {
-            auto stripped = without_clipboard_formats(data, 1u << IClipboard::kFiles);
+            auto stripped = without_clipboard_formats(data, kClipboardFileFormats);
             if (stripped->hash() == hash) {
                 return stripped;
             }
@@ -2622,6 +2763,7 @@ Server::removeClient(BaseClientProxy* client)
         }
     }
     failClipboardFileRequests(client, kClipboardEnd);
+    removeClientFromFileParts(client);
 
 	return true;
 }

@@ -134,6 +134,17 @@ public:
     virtual void provideClipboardFile(ClipboardID id, const ClipboardFileRequestInfo& request,
                                       const fs::path& path, std::uint64_t size) { }
 
+    //! Send the client a part of a shared file that it requested and that another client has sent
+    virtual void provideClipboardFilePart(const ClipboardFileRequestInfo& request,
+                                          std::string data) { }
+
+    //! Tell the client that a part of a shared file that it requested is not available
+    /*!
+    \p lost tells that this is only because the client that has the file is not connected.
+    */
+    virtual void provideClipboardFilePartUnavailable(const ClipboardFileRequestInfo& request,
+                                                     bool lost) { }
+
     //! Tell the client that a shared file it requested is not available
     virtual void provideClipboardFileUnavailable(ClipboardID id, std::uint64_t hash,
                                                  std::uint32_t index) { }

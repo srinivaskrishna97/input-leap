@@ -17,8 +17,10 @@
 #pragma once
 
 #include "base/EventTarget.h"
+#include "base/RecentValues.h"
 #include "inputleap/ClipboardData.h"
 #include "inputleap/ClipboardFiles.h"
+#include "inputleap/ClipboardHelperMessages.h"
 #include "inputleap/clipboard_types.h"
 #include "io/filesystem.h"
 
@@ -40,6 +42,7 @@
 namespace inputleap {
 
 class IEventQueue;
+class MSWindowsClipboardFileLink;
 
 /*! Reads and writes the Windows clipboard on a dedicated thread.
 
@@ -64,9 +67,16 @@ captures by itself only if the helper does not answer.
 
 Files are listed on the clipboard without their contents (see ClipboardFileList). The worker
 remembers where the files that it captured are, so that they can be sent when another screen
-pastes them (get_file()), and when offered files are pasted here, it fetches them one by one
-from the other screen (CLIPBOARD_FILE_REQUESTED events answered with file_chunk()) before the
-paste completes.
+pastes them (get_file()).
+
+Files that another screen offers are put on the clipboard by the helper, in a way that lets
+applications read them from the other screen while they paste them (see
+MSWindowsClipboardFilesObject). The worker passes the helper's requests for parts of the files on
+as CLIPBOARD_FILE_REQUESTED events, and the answers, which arrive with file_chunk(), to the helper.
+Without the helper, and if the other screen has an older version that cannot send parts of files,
+the worker puts only the format of a file list on the clipboard, and when it is pasted, fetches the
+files one by one before the paste completes. Explorer often asks for the list without a paste, so
+the files may then be fetched too early.
 
 Windows denies access to the clipboard while the session is locked. An update that arrives then is
 applied once the session has been unlocked.
@@ -79,15 +89,22 @@ arriving.
 */
 class MSWindowsClipboardWorker {
 public:
-    explicit MSWindowsClipboardWorker(IEventQueue* events);
+    /// Starts a program, given its command line, and returns its process, a HANDLE, or nullptr.
+    using ProgramStarter = std::function<void*(const std::string& command_line)>;
+
+    /*! \p start_program starts the helper program in place of the user at the console, whatever the
+        privileges of this process are. For tests. */
+    explicit MSWindowsClipboardWorker(IEventQueue* events, ProgramStarter start_program = nullptr);
     ~MSWindowsClipboardWorker();
 
     MSWindowsClipboardWorker(const MSWindowsClipboardWorker&) = delete;
     MSWindowsClipboardWorker& operator=(const MSWindowsClipboardWorker&) = delete;
 
     /*! Target of the events that the worker sends: CLIPBOARD_CAPTURED when a capture has
-        completed and CLIPBOARD_DATA_REQUESTED (with a ClipboardOffer) when an application
-        requests the data of offered contents.
+        completed, CLIPBOARD_DATA_REQUESTED (with a ClipboardOffer) when an application requests the
+        data of offered contents, CLIPBOARD_FILE_REQUESTED (with a ClipboardFileRequestInfo) when
+        a file is needed, and CLIPBOARD_TRANSFER_PROGRESS (with a ClipboardTransferProgressInfo) while
+        an application waits for files that the helper fetches.
     */
     const EventTarget* event_target() const { return &target_; }
 
@@ -166,6 +183,28 @@ private:
         Kind kind = Kind::Apply;
         MarshalledClipboardPtr data;
         ClipboardOffer offer;
+
+        // for offers of files, which the helper puts on the clipboard: when the worker got to it,
+        // whether the data has been requested, how often the helper has tried, and whether it cannot
+        std::chrono::steady_clock::time_point started;
+        bool data_requested = false;
+        int placements = 0;
+        bool without_helper = false;
+    };
+
+    // files that the helper has been told to put on the clipboard
+    struct HelperOffer {
+        enum class State {
+            None,
+            // the helper has not answered yet
+            Pending,
+            // the helper has put them there. something else may have replaced them since.
+            Placed,
+        };
+        State state = State::None;
+        ClipboardOffer offer;
+        // whether the user has copied something else while it was pending
+        bool discarded = false;
     };
 
     // contents offered without data that are currently on the clipboard
@@ -216,6 +255,7 @@ private:
     void enqueue(Command command);
     void start_helper();
     void stop_helper();
+    void forget_helper();
     void check_helper();
     bool helper_running() const;
     bool request_helper_capture();
@@ -223,6 +263,12 @@ private:
     void on_helper_capture(const COPYDATASTRUCT* data);
     void on_helper_paths(const COPYDATASTRUCT* data);
     void on_helper_owned(const COPYDATASTRUCT* data);
+    void on_helper_offer_result(const COPYDATASTRUCT* data);
+    bool helper_can_offer(const Command& command) const;
+    bool helper_has_offered(const ClipboardOffer& offer) const;
+    bool can_wait_for_helper(Command& command, bool& request_list);
+    bool offer_through_helper(Command& command);
+    void finish_helper_offer(ClipboardHelperOfferResult result);
     void capture_locally();
     void remember_file_paths(std::uint64_t hash, std::vector<fs::path> paths);
     static std::string files_of(const MarshalledClipboardPtr& data);
@@ -251,6 +297,10 @@ private:
 
     IEventQueue* events_;
     EventTarget target_;
+    ProgramStarter start_program_;
+
+    // carries the contents of files to the helper
+    std::unique_ptr<MSWindowsClipboardFileLink> file_link_;
 
     std::thread thread_;
     HWND window_ = nullptr;
@@ -276,6 +326,7 @@ private:
     DWORD helper_owned_sequence_ = 0;
     bool capture_pending_ = false;
     OfferState offer_;
+    HelperOffer helper_offer_;
     // whether offered contents can be requested, i.e. there is a connection to other screens
     bool offers_available_ = false;
 
@@ -296,6 +347,7 @@ private:
     HANDLE helper_process_ = nullptr;
     DWORD helper_pid_ = 0;
     HWND helper_window_ = nullptr;
+    HWND helper_file_window_ = nullptr;
     int helper_starts_ = 0;
     // whether the helper has not been started because nobody has signed in yet
     bool helper_waits_for_user_ = false;
@@ -304,14 +356,16 @@ private:
     // the paths of the files listed by a capture, which the helper sends ahead of the capture,
     // by clipboard sequence number
     std::map<DWORD, std::vector<fs::path>> helper_paths_;
+    // the update that the helper is working on, see helper_offer_
+    Command helper_command_;
 
     // shared between the threads, guarded by mutex_
     FileFetch fetch_;
     // where files of failed pastes are, which the worker thread removes
     std::vector<fs::path> abandoned_directories_;
-    // the files listed by contents, by the hash of the contents: captured here or fetched here
-    std::map<std::uint64_t, std::vector<fs::path>> file_paths_;
-    std::deque<std::uint64_t> file_paths_order_;
+    // the files listed by contents, by the hash of the contents: captured here or fetched here.
+    // a few lists are remembered, so that their files can still be sent after the clipboard changed.
+    RecentValues<std::uint64_t, std::vector<fs::path>> file_paths_{4};
     std::map<std::pair<std::uint64_t, std::uint32_t>, KeptFile> kept_files_;
     std::function<void(const ClipboardTransferProgress&)> progress_callback_;
 };

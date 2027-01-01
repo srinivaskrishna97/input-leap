@@ -345,4 +345,23 @@ std::string MSWindowsLocalPeer::program_directory()
     return to_utf8(fs::path(std::wstring(buffer.data(), length)).parent_path().wstring());
 }
 
+std::string MSWindowsLocalPeer::program_name(unsigned long pid)
+{
+    std::string name = "an unknown program";
+    if (pid == 0) {
+        return name;
+    }
+    Handle process;
+    process.value = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!process.ok()) {
+        return name;
+    }
+    std::vector<wchar_t> buffer(1024);
+    DWORD length = static_cast<DWORD>(buffer.size());
+    if (QueryFullProcessImageNameW(process.value, 0, buffer.data(), &length)) {
+        name = to_utf8(fs::path(std::wstring(buffer.data(), length)).filename().wstring());
+    }
+    return name;
+}
+
 } // namespace inputleap

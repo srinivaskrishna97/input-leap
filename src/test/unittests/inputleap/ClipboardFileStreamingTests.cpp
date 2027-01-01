@@ -24,9 +24,11 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <fstream>
 #include <map>
 #include <random>
+#include <utility>
 #include <vector>
 
 namespace inputleap {
@@ -236,6 +238,133 @@ TEST(ClipboardFileStreamingTests, the_streamer_sends_a_file_from_disk_in_chunks)
     ASSERT_EQ(chunks.size(), 2u);
     EXPECT_EQ(chunks[0].mark_, kDataStart);
     EXPECT_EQ(chunks[1].mark_, kDataEnd);
+
+    fs::remove(file);
+}
+
+TEST(ClipboardFileStreamingTests, headers_of_file_parts_repeat_the_request)
+{
+    ClipboardFileRequestInfo request;
+    request.hash = 0x0123456789abcdefull;
+    request.index = 7;
+    request.offset = 5000000000ull;
+    request.length = 1000;
+
+    std::string text = make_clipboard_file_part_header(request, true).format();
+    // versions that don't know parts reject them
+    EXPECT_EQ(text, "3 0 1000 1000 0123456789abcdef 7 5000000000");
+    ClipboardTransferHeader parsed;
+    ASSERT_TRUE(ClipboardTransferHeader::parse(text, parsed));
+    EXPECT_EQ(parsed.kind, ClipboardTransferHeader::Kind::File);
+    EXPECT_TRUE(parsed.file_part);
+    EXPECT_EQ(parsed.encoding, ClipboardEncoding::None);
+    EXPECT_EQ(parsed.hash, request.hash);
+    EXPECT_EQ(parsed.file_index, 7u);
+    EXPECT_EQ(parsed.file_offset, request.offset);
+    EXPECT_EQ(parsed.size, 1000u);
+
+    text = make_clipboard_file_part_header(request, false).format();
+    ASSERT_TRUE(ClipboardTransferHeader::parse(text, parsed));
+    EXPECT_TRUE(parsed.file_part);
+    EXPECT_EQ(parsed.encoding, ClipboardEncoding::Unavailable);
+    EXPECT_EQ(parsed.file_index, 7u);
+    EXPECT_EQ(parsed.file_offset, request.offset);
+
+    // whole files are not parts
+    ASSERT_TRUE(ClipboardTransferHeader::parse(make_clipboard_file_header(1, 2, 3, 4).format(),
+                                               parsed));
+    EXPECT_FALSE(parsed.file_part);
+
+    EXPECT_FALSE(ClipboardTransferHeader::parse("3 0 10 20 0123456789abcdef 1 0", parsed));
+    EXPECT_FALSE(ClipboardTransferHeader::parse("3 1 10 20 0123456789abcdef 1 0", parsed));
+    EXPECT_FALSE(ClipboardTransferHeader::parse("3 0 10 10 0123456789abcdef", parsed));
+    EXPECT_FALSE(ClipboardTransferHeader::parse("3 0 99999999 99999999 0123456789abcdef 1 0",
+                                                parsed));
+}
+
+TEST(ClipboardFileStreamingTests, parts_of_a_file_arrive_as_they_were_requested)
+{
+    std::string contents(300 * 1024, '\0');
+    std::mt19937 random(11);
+    for (char& c : contents) {
+        c = static_cast<char>(random());
+    }
+    fs::path file = temporary_file("parts.bin", contents);
+
+    // the receiver is fed with what the streamer sends
+    ClipboardTransferReceiver receiver(1 << 20);
+    std::string received;
+    receiver.set_file_sink([&](const ClipboardTransferHeader& header, std::uint64_t offset,
+                               const std::string& chunk) {
+        EXPECT_TRUE(header.file_part);
+        EXPECT_EQ(offset, header.file_offset + received.size());
+        received += chunk;
+        return true;
+    });
+    std::vector<std::pair<std::uint64_t, std::string>> parts;
+    std::size_t failed = 0;
+    NiceMock<MockEventQueue> events;
+    EventTarget stream_target;
+    ClipboardStreamer streamer(&events, &stream_target, [&](const ClipboardChunk& chunk, bool) {
+        auto status = receiver.add(chunk.mark_, chunk.data_);
+        if (status == ClipboardTransferReceiver::Status::Complete) {
+            parts.emplace_back(receiver.header().file_offset, received);
+            received.clear();
+        }
+        else if (status != ClipboardTransferReceiver::Status::InProgress) {
+            ++failed;
+            received.clear();
+        }
+    });
+
+    auto send = [&](std::uint64_t offset, std::uint32_t length, const fs::path& path) {
+        ClipboardFileRequestInfo request;
+        request.hash = 5;
+        request.offset = offset;
+        request.length = length;
+        streamer.send_file_part(0, make_clipboard_file_part_header(request, true).format(), path,
+                                offset, length);
+    };
+    send(0, 100 * 1024, file);
+    send(200 * 1024, 100 * 1024, file);
+    send(0, 10, file / "missing");
+    send(299 * 1024, 2 * 1024, file); // beyond the end
+    send(100 * 1024, 7, file);
+    for (int i = 0; i < 10000 && !streamer.is_idle(); ++i) {
+        streamer.on_output_flushed();
+    }
+    ASSERT_TRUE(streamer.is_idle());
+    EXPECT_EQ(failed, 2u);
+    ASSERT_EQ(parts.size(), 3u);
+    EXPECT_EQ(parts[0].first, 0u);
+    EXPECT_TRUE(parts[0].second == contents.substr(0, 100 * 1024));
+    EXPECT_EQ(parts[1].first, 200u * 1024);
+    EXPECT_TRUE(parts[1].second == contents.substr(200 * 1024));
+    EXPECT_EQ(parts[2].second, contents.substr(100 * 1024, 7));
+
+    fs::remove(file);
+}
+
+TEST(ClipboardFileStreamingTests, the_times_of_listed_files_come_along)
+{
+    fs::path file = temporary_file("times.bin", "abc");
+    const auto time = fs::last_write_time(file);
+    const std::string data = marshall_clipboard_file_times({fs::path(), file, file / "missing"});
+    auto times = parse_clipboard_file_times(data, 3);
+    ASSERT_EQ(times.size(), 3u);
+    EXPECT_EQ(times[0], 0u);
+    EXPECT_EQ(times[1], static_cast<std::uint64_t>(time.time_since_epoch().count()));
+    EXPECT_EQ(times[2], 0u);
+
+    // a file that has been changed makes the contents of the clipboard different
+    fs::last_write_time(file, time + std::chrono::seconds(10));
+    EXPECT_NE(marshall_clipboard_file_times({fs::path(), file, file / "missing"}), data);
+
+    // the list and the times have to fit
+    EXPECT_TRUE(parse_clipboard_file_times(data, 2).empty());
+    EXPECT_TRUE(parse_clipboard_file_times(data, 4).empty());
+    EXPECT_TRUE(parse_clipboard_file_times(data + "x", 3).empty());
+    EXPECT_TRUE(parse_clipboard_file_times("", 1).empty());
 
     fs::remove(file);
 }

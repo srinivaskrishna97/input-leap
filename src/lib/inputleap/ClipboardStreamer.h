@@ -54,6 +54,10 @@ written in the meantime are therefore delayed by at most one window.
 Transfers are sent one at a time because the receiver reassembles one clipboard at a time.
 Sending new contents for a clipboard replaces a pending or partially sent transfer of the same
 clipboard. The receiver discards partial data when it sees the start of the new transfer.
+
+Parts of shared files are different: the receiver has asked for each of them and waits for it, so
+they are all sent, in order, whatever happens to the clipboard in the meantime. Contents go ahead of
+the parts that have not been started, so that they don't have to wait for a large file.
 */
 class ClipboardStreamer : public EventTarget {
 public:
@@ -91,10 +95,19 @@ public:
     void send_file(ClipboardID id, std::uint32_t sequence, std::string start_payload,
                    const fs::path& file, std::uint64_t offset, std::uint64_t size);
 
+    /// Like send_encoded(), for the answer to a request for a part of a shared file.
+    void send_part(ClipboardID id, std::string start_payload,
+                   std::shared_ptr<const std::string> payload);
+
+    /// Like send_file(), for the answer to a request for a part of a shared file.
+    void send_file_part(ClipboardID id, std::string start_payload, const fs::path& file,
+                        std::uint64_t offset, std::uint64_t size);
+
     /// Drops all pending transfers. A partially sent transfer is left incomplete.
     void cancel();
 
-    /// Drops pending transfers of clipboard \p id, e.g. because its contents have changed.
+    /// Drops pending transfers of clipboard \p id, e.g. because its contents have changed. Parts
+    /// of shared files are still sent.
     void cancel(ClipboardID id);
 
     /// Returns true if nothing is being sent.
@@ -123,6 +136,8 @@ private:
         std::uint64_t offset = 0;
         bool started = false;
         bool failed = false;
+        // a part of a shared file, which other transfers don't replace
+        bool part = false;
 
         bool from_file() const { return !file.empty(); }
         const std::string& bytes() const;

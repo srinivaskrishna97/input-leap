@@ -33,11 +33,15 @@
 #include "base/Fwd.h"
 #include "base/Event.h"
 #include "base/EventTarget.h"
+#include "base/RecentValues.h"
 #include "base/Stopwatch.h"
 #include "base/EventTypes.h"
 
+#include <list>
 #include <map>
 #include <set>
+#include <string>
+#include <utility>
 #include <vector>
 
 namespace inputleap {
@@ -336,6 +340,16 @@ private:
     void onClipboardFileRequested(BaseClientProxy* requester,
                                   const ClipboardFileRequestInfo& request);
     void onClipboardFileChunk(const ClipboardFileChunkInfo& chunk);
+
+    // like onClipboardFileRequested(), for a request for a part of the file
+    void onClipboardFilePartRequested(BaseClientProxy* requester,
+                                      const ClipboardFileRequestInfo& request);
+
+    // passes a piece from \p owner on to the screen that has requested the part it belongs to
+    void onClipboardFilePartChunk(BaseClientProxy* owner, const ClipboardFileChunkInfo& chunk);
+
+    // remembers which screen answers requests for parts of the files that the offered contents list
+    void rememberFileOwner(const ClipboardOffer& offer, const std::string& name);
     void onClipboardDataRequested(BaseClientProxy* requester, ClipboardID id,
                                   const ClipboardOffer& offer);
 
@@ -353,6 +367,9 @@ private:
     // tells the screens waiting for shared files of a client that they won't arrive: those it
     // was sending as the given clipboard, or all with kClipboardEnd
     void failClipboardFileRequests(BaseClientProxy* owner, ClipboardID id);
+
+    // likewise for parts of files, and nothing is sent to a client that has gone
+    void removeClientFromFileParts(BaseClientProxy* client);
 
     // finds known clipboard contents by their hash
     MarshalledClipboardPtr findClipboardData(std::uint64_t hash) const;
@@ -418,6 +435,16 @@ private:
         std::vector<BaseClientProxy*> m_waiting;
     };
 
+    // a part of a shared file that has been requested from the client that has the file
+    struct ClipboardFilePart {
+        BaseClientProxy* m_owner = nullptr;
+        // the screen that wants it, or nullptr if that has gone in the meantime
+        BaseClientProxy* m_requester = nullptr;
+        ClipboardFileRequestInfo m_request;
+        // what has arrived so far, if another client wants it
+        std::string m_data;
+    };
+
     class ClipboardInfo {
     public:
         ClipboardInfo();
@@ -476,6 +503,12 @@ private:
     // clipboard cache
     ClipboardInfo m_clipboards[kClipboardEnd];
     std::map<std::pair<std::uint64_t, std::uint32_t>, ClipboardFileForward> m_fileForwards;
+    // in the order of the requests, in which each client answers them
+    std::list<ClipboardFilePart> m_fileParts;
+    // the names of the screens that shared the latest lists of files and that can be asked for parts
+    // of them, by the hash of the contents that list them.  a paste that is under way goes on after
+    // something else has been copied.
+    RecentValues<std::uint64_t, std::string> m_fileOwners{16};
 
     // state saved when screen saver activates
     BaseClientProxy* m_activeSaver;

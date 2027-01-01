@@ -231,6 +231,59 @@ TEST_F(ClipboardStreamerTest, plain_transfers_are_not_encoded)
     }
 }
 
+TEST_F(ClipboardStreamerTest, parts_of_files_are_sent_whatever_happens_to_the_clipboard)
+{
+    // the receiver waits for each of them
+    auto part = [this](ClipboardID id, std::size_t size, char fill) {
+        streamer_.send_part(id, std::to_string(size),
+                            std::make_shared<const std::string>(size, fill));
+    };
+    const std::size_t kPart = 300 * 1000;
+    part(0, kPart, '1');
+    part(0, kPart, '2');
+    part(1, 5, '3');
+    ASSERT_FALSE(streamer_.is_idle());
+
+    // new contents neither replace the parts nor wait for those that have not been started
+    streamer_.send(0, 0, make_marshalled_clipboard("outdated"));
+    streamer_.send(0, 0, make_marshalled_clipboard("text"));
+    flush_until_idle();
+
+    auto transfers = received();
+    ASSERT_EQ(transfers.size(), 4u);
+    EXPECT_TRUE(transfers[0].second == std::string(kPart, '1'));
+    EXPECT_EQ(transfers[1].second, "text");
+    EXPECT_TRUE(transfers[2].second == std::string(kPart, '2'));
+    EXPECT_EQ(transfers[3].first, 1);
+    EXPECT_EQ(transfers[3].second, "33333");
+}
+
+TEST_F(ClipboardStreamerTest, cancelling_a_clipboard_keeps_parts_of_files)
+{
+    streamer_.send(0, 0, data_of_size(200 * 1000, 'c'));
+    streamer_.send_part(0, "6", std::make_shared<const std::string>("abcdef"));
+    streamer_.cancel(0);
+    flush_until_idle();
+    auto transfers = received();
+    ASSERT_EQ(transfers.size(), 1u);
+    EXPECT_EQ(transfers[0].second, "abcdef");
+
+    // unless the connection ends
+    streamer_.send_part(0, "200000", std::make_shared<const std::string>(200 * 1000, 'd'));
+    streamer_.cancel();
+    EXPECT_TRUE(streamer_.is_idle());
+}
+
+TEST_F(ClipboardStreamerTest, a_part_that_is_not_available_has_no_data)
+{
+    streamer_.send_part(0, "0", nullptr);
+    ASSERT_EQ(chunks_.size(), 2u);
+    EXPECT_EQ(chunks_[0].mark_, kDataStart);
+    EXPECT_EQ(chunks_[1].mark_, kDataEnd);
+    EXPECT_TRUE(encoded_[0]);
+    EXPECT_TRUE(encoded_[1]);
+}
+
 TEST_F(ClipboardStreamerTest, cancel_one_clipboard)
 {
     auto first = data_of_size(200 * 1000, 'f');

@@ -20,6 +20,7 @@
 #include "inputleap/ClipboardFiles.h"
 #include "common/DataDirectories.h"
 #include "base/Log.h"
+#include "base/RecentValues.h"
 
 #include <shellapi.h>
 #include <shlobj.h>
@@ -28,8 +29,6 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
-#include <deque>
-#include <map>
 #include <mutex>
 
 namespace inputleap {
@@ -49,10 +48,8 @@ fs::path received_files_root()
 const std::size_t kRememberedFileLists = 4;
 
 std::mutex g_file_lists_mutex;
-std::map<std::uint64_t, std::vector<fs::path>> g_listed_paths;
-std::deque<std::uint64_t> g_listed_order;
-std::map<std::uint64_t, fs::path> g_received_directories;
-std::deque<std::uint64_t> g_received_order;
+RecentValues<std::uint64_t, std::vector<fs::path>> g_listed_paths{kRememberedFileLists};
+RecentValues<std::uint64_t, fs::path> g_received_directories{kRememberedFileLists};
 
 std::uint64_t listing_hash(const std::string& listing)
 {
@@ -107,11 +104,11 @@ bool MSWindowsClipboardFileConverter::take_listed_paths(const std::string& listi
                                                         std::vector<fs::path>& paths)
 {
     std::lock_guard<std::mutex> lock(g_file_lists_mutex);
-    auto found = g_listed_paths.find(listing_hash(listing));
-    if (found == g_listed_paths.end()) {
+    const std::vector<fs::path>* found = g_listed_paths.find(listing_hash(listing));
+    if (found == nullptr) {
         return false;
     }
-    paths = found->second;
+    paths = *found;
     return true;
 }
 
@@ -119,13 +116,7 @@ void MSWindowsClipboardFileConverter::register_received_files(const std::string&
                                                               const fs::path& directory)
 {
     std::lock_guard<std::mutex> lock(g_file_lists_mutex);
-    std::uint64_t hash = listing_hash(listing);
-    g_received_directories[hash] = directory;
-    g_received_order.push_back(hash);
-    while (g_received_order.size() > kRememberedFileLists) {
-        g_received_directories.erase(g_received_order.front());
-        g_received_order.pop_front();
-    }
+    g_received_directories.put(listing_hash(listing), directory);
 }
 
 HANDLE MSWindowsClipboardFileConverter::fromIClipboard(const std::string& data) const
@@ -146,9 +137,9 @@ HANDLE MSWindowsClipboardFileConverter::fromIClipboard(const std::string& data) 
         fs::path directory;
         {
             std::lock_guard<std::mutex> lock(g_file_lists_mutex);
-            auto found = g_received_directories.find(listing_hash(data));
-            if (found != g_received_directories.end()) {
-                directory = found->second;
+            const fs::path* found = g_received_directories.find(listing_hash(data));
+            if (found != nullptr) {
+                directory = *found;
             }
         }
         if (directory.empty()) {
@@ -223,13 +214,7 @@ std::string MSWindowsClipboardFileConverter::toIClipboard(HANDLE data) const
     }
     {
         std::lock_guard<std::mutex> lock(g_file_lists_mutex);
-        std::uint64_t hash = listing_hash(out);
-        g_listed_paths[hash] = std::move(file_paths);
-        g_listed_order.push_back(hash);
-        while (g_listed_order.size() > kRememberedFileLists) {
-            g_listed_paths.erase(g_listed_order.front());
-            g_listed_order.pop_front();
-        }
+        g_listed_paths.put(listing_hash(out), std::move(file_paths));
     }
     ClipboardFileList list;
     list.parse(out);

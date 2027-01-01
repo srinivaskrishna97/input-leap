@@ -16,8 +16,8 @@
 
 #include "platform/MSWindowsClipboardWorker.h"
 
-#include "inputleap/ClipboardHelperMessages.h"
 #include "platform/MSWindowsClipboardFileConverter.h"
+#include "platform/MSWindowsClipboardFileLink.h"
 #include "platform/MSWindowsLocalPeer.h"
 #include "common/DataDirectories.h"
 
@@ -49,6 +49,7 @@ const UINT_PTR kClipboardWorkerCaptureTimer = 1;
 const UINT_PTR kClipboardWorkerRetryTimer = 2;
 const UINT_PTR kClipboardWorkerHelperFallbackTimer = 3;
 const UINT_PTR kClipboardWorkerHelperWatchTimer = 4;
+const UINT_PTR kClipboardWorkerHelperOfferTimer = 5;
 
 // The helper that captures the clipboard as the user, see ClipboardHelperMessages.h. If it
 // does not answer a request for a capture in time, the worker captures by itself.
@@ -57,9 +58,21 @@ const UINT kClipboardHelperFallbackMs = 1500;
 const UINT kClipboardHelperWatchMs = 3000;
 const int kClipboardHelperMaxStarts = 10;
 
-// How many lists of files are remembered, so that their files can still be sent after the
-// clipboard changed.
-const std::size_t kClipboardRememberedFileLists = 4;
+// The helper puts files on the clipboard. It needs their list for that, which normally comes right
+// after the offer. If the list does not come, the worker asks for it. If that takes too long as
+// well, or if the helper has just been started and is not ready in time, the files are offered
+// without the helper.
+const std::chrono::milliseconds kClipboardFileListWait(100);
+const std::chrono::milliseconds kClipboardHelperOfferWait(3000);
+
+// How long the helper may take to put files on the clipboard. Other programs may have the clipboard
+// open, so it tries for two seconds.
+const UINT kClipboardHelperOfferLimitMs = 3000;
+
+// If the clipboard has changed before the helper gets to it, the worker waits a moment to hear
+// whether the user has copied something, and otherwise tries again.
+const UINT kClipboardHelperOfferRetryMs = 100;
+const int kClipboardHelperMaxPlacements = 5;
 
 // The process that has the clipboard open, i.e. the one that asks for a format to be rendered,
 // for the log.
@@ -71,16 +84,7 @@ std::string clipboard_requester()
     }
     DWORD pid = 0;
     GetWindowThreadProcessId(window, &pid);
-    std::string name = "pid " + std::to_string(pid);
-    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (process != nullptr) {
-        wchar_t path[MAX_PATH] = {};
-        DWORD length = MAX_PATH;
-        if (QueryFullProcessImageNameW(process, 0, path, &length)) {
-            name = fs::path(path).filename().u8string() + " (" + name + ")";
-        }
-        CloseHandle(process);
-    }
+    std::string name = MSWindowsLocalPeer::program_name(pid) + " (pid " + std::to_string(pid) + ")";
     wchar_t window_class[64] = {};
     if (GetClassNameW(window, window_class, 64) > 0) {
         name += ", window class " + fs::path(window_class).u8string();
@@ -130,14 +134,28 @@ ATOM g_clipboard_worker_class = 0;
 
 } // namespace
 
-MSWindowsClipboardWorker::MSWindowsClipboardWorker(IEventQueue* events) :
-    events_{events}
+MSWindowsClipboardWorker::MSWindowsClipboardWorker(IEventQueue* events,
+                                                   ProgramStarter start_program) :
+    events_{events},
+    start_program_{std::move(start_program)}
 {
     // files of other screens kept here to be passed on are of no use after a restart
     {
         std::error_code ec;
         fs::remove_all(DataDirectories::profile() / "clipboard-kept", ec);
     }
+
+    file_link_ = std::make_unique<MSWindowsClipboardFileLink>(
+        [this](const ClipboardFileRequestInfo& request) {
+            events_->add_event(EventType::CLIPBOARD_FILE_REQUESTED, &target_,
+                               create_event_data<ClipboardFileRequestInfo>(request));
+        },
+        [this](const ClipboardTransferProgress& progress) {
+            ClipboardTransferProgressInfo info;
+            info.progress = progress;
+            events_->add_event(EventType::CLIPBOARD_TRANSFER_PROGRESS, &target_,
+                               create_event_data<ClipboardTransferProgressInfo>(info));
+        });
 
     // shared so that it stays alive until both threads are done with it
     auto started = std::make_shared<std::promise<bool>>();
@@ -269,6 +287,9 @@ LRESULT MSWindowsClipboardWorker::handle_message(UINT msg, WPARAM wparam, LPARAM
             }
         } else if (wparam == kClipboardWorkerHelperWatchTimer) {
             check_helper();
+        } else if (wparam == kClipboardWorkerHelperOfferTimer) {
+            LOG_WARN("the clipboard helper does not answer, offering the files without it");
+            finish_helper_offer(ClipboardHelperOfferResult::Failed);
         }
         return 0;
 
@@ -288,6 +309,10 @@ LRESULT MSWindowsClipboardWorker::handle_message(UINT msg, WPARAM wparam, LPARAM
         }
         if (data != nullptr && data->dwData == kClipboardHelperOwnedMagic) {
             on_helper_owned(data);
+            return TRUE;
+        }
+        if (data != nullptr && data->dwData == kClipboardHelperOfferResultMagic) {
+            on_helper_offer_result(data);
             return TRUE;
         }
         // the GUI, which runs as the user, sends the paths of the files on the clipboard
@@ -312,6 +337,7 @@ LRESULT MSWindowsClipboardWorker::handle_message(UINT msg, WPARAM wparam, LPARAM
     case WM_CLOSE:
         KillTimer(window_, kClipboardWorkerCaptureTimer);
         KillTimer(window_, kClipboardWorkerRetryTimer);
+        KillTimer(window_, kClipboardWorkerHelperOfferTimer);
         DestroyWindow(window_);
         return 0;
 
@@ -532,8 +558,16 @@ bool MSWindowsClipboardWorker::deliver(const MarshalledClipboardPtr& data)
         wanted = true;
     }
 
+    // the helper has the data of the files that it puts on the clipboard
+    if (helper_offer_.state != HelperOffer::State::None &&
+        helper_offer_.offer.describes(*data)) {
+        wanted = true;
+    }
+
     if (wanted) {
         LOG_DEBUG("received offered clipboard data, size=%zu", data->size());
+        // an offer of files may be waiting for it
+        post(kClipboardWorkerMsgCommands);
     }
     return wanted;
 }
@@ -552,16 +586,24 @@ void MSWindowsClipboardWorker::discard_updates()
 {
     std::lock_guard<std::mutex> lock(mutex_);
     commands_.clear();
+    if (helper_offer_.state == HelperOffer::State::Pending) {
+        helper_offer_.discarded = true;
+    }
 }
 
 void MSWindowsClipboardWorker::offers_available()
 {
-    std::lock_guard<std::mutex> lock(mutex_);
-    offers_available_ = true;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        offers_available_ = true;
+    }
+    file_link_->set_connected(true);
 }
 
 void MSWindowsClipboardWorker::offers_unavailable()
 {
+    file_link_->set_connected(false);
+
     std::lock_guard<std::mutex> lock(mutex_);
 
     // offers that still wait to be put on the clipboard could not be kept
@@ -609,13 +651,35 @@ void MSWindowsClipboardWorker::process_commands()
 
     while (true) {
         Command command;
+        bool wait = false;
+        bool request_list = false;
+        ClipboardOffer wanted_list;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            if (commands_.empty()) {
+            if (commands_.empty() || helper_offer_.state == HelperOffer::State::Pending) {
+                // finish_helper_offer() goes on once the helper has answered
                 return;
             }
-            command = std::move(commands_.front());
-            commands_.pop_front();
+
+            Command& next = commands_.front();
+            if (helper_can_offer(next)) {
+                if (commands_.size() > 1 || helper_has_offered(next.offer)) {
+                    // what follows replaces it, or the files are there already: the same contents
+                    // are often offered for both InputLeap clipboards
+                    commands_.pop_front();
+                    continue;
+                }
+                if (!next.data || helper_file_window_ == nullptr) {
+                    // the helper needs their list, or is not ready yet. the offer stays where
+                    // deliver() finds it.
+                    wait = can_wait_for_helper(next, request_list);
+                    wanted_list = next.offer;
+                }
+            }
+            if (!wait) {
+                command = std::move(commands_.front());
+                commands_.pop_front();
+            }
 
             // only the latest of several queued updates matters
             while (command.kind == Command::Kind::Apply && !commands_.empty() &&
@@ -623,6 +687,16 @@ void MSWindowsClipboardWorker::process_commands()
                 command = std::move(commands_.front());
                 commands_.pop_front();
             }
+        }
+        if (wait) {
+            if (request_list) {
+                LOG_DEBUG("requesting the list of the files on another screen");
+                events_->add_event(EventType::CLIPBOARD_DATA_REQUESTED, &target_,
+                                   create_event_data<ClipboardOffer>(wanted_list));
+            }
+            SetTimer(window_, kClipboardWorkerRetryTimer,
+                     static_cast<UINT>(kClipboardFileListWait.count()), nullptr);
+            return;
         }
 
         bool ok = false;
@@ -634,6 +708,9 @@ void MSWindowsClipboardWorker::process_commands()
             ok = clear_now();
             break;
         case Command::Kind::Offer:
+            if (helper_can_offer(command) && offer_through_helper(command)) {
+                return;
+            }
             ok = offer_now(command.offer, command.data);
             break;
         }
@@ -750,6 +827,139 @@ bool MSWindowsClipboardWorker::offer_now(const ClipboardOffer& offer,
     return true;
 }
 
+bool MSWindowsClipboardWorker::helper_can_offer(const Command& command) const
+{
+    // a helper that has not said hello yet has just been started
+    return command.kind == Command::Kind::Offer && !command.without_helper &&
+           (command.offer.formats & (1u << IClipboard::kFiles)) != 0 && command.offer.file_parts &&
+           (helper_file_window_ != nullptr || helper_window_ == nullptr) && helper_running();
+}
+
+bool MSWindowsClipboardWorker::helper_has_offered(const ClipboardOffer& offer) const
+{
+    // note -- mutex_ must be locked on entry
+    if (helper_offer_.state != HelperOffer::State::Placed || helper_offer_.offer != offer) {
+        return false;
+    }
+    // unless something has replaced the files since
+    HWND owner = GetClipboardOwner();
+    DWORD pid = 0;
+    return owner != nullptr && GetWindowThreadProcessId(owner, &pid) != 0 && pid == helper_pid_;
+}
+
+bool MSWindowsClipboardWorker::can_wait_for_helper(Command& command, bool& request_list)
+{
+    // note -- mutex_ must be locked on entry
+    const auto now = std::chrono::steady_clock::now();
+    if (command.started == std::chrono::steady_clock::time_point()) {
+        command.started = now;
+    }
+    const auto waited = now - command.started;
+    if (waited >= kClipboardHelperOfferWait) {
+        LOG_WARN("offering files of another screen without the clipboard helper, as %s",
+                 command.data ? "it does not start" : "their list does not arrive");
+        command.without_helper = true;
+        return false;
+    }
+    if (waited >= kClipboardFileListWait && !command.data && !command.data_requested) {
+        command.data_requested = true;
+        request_list = true;
+    }
+    return true;
+}
+
+bool MSWindowsClipboardWorker::offer_through_helper(Command& command)
+{
+    const std::string payload = encode_clipboard_helper_offer(
+        GetClipboardSequenceNumber(), command.offer.hash, command.data->data());
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        helper_offer_ = HelperOffer{};
+        helper_offer_.state = HelperOffer::State::Pending;
+        helper_offer_.offer = command.offer;
+    }
+    helper_command_ = std::move(command);
+    ++helper_command_.placements;
+
+    COPYDATASTRUCT data;
+    data.dwData = kClipboardHelperOfferMagic;
+    data.cbData = static_cast<DWORD>(payload.size());
+    data.lpData = const_cast<char*>(payload.data());
+    DWORD_PTR result = 0;
+    if (!SendMessageTimeoutW(helper_file_window_, WM_COPYDATA, reinterpret_cast<WPARAM>(window_),
+                             reinterpret_cast<LPARAM>(&data), SMTO_ABORTIFHUNG | SMTO_BLOCK, 1000,
+                             &result) ||
+        result == 0) {
+        LOG_WARN("the clipboard helper does not take the files of another screen (error %lu)",
+                 GetLastError());
+        command = std::move(helper_command_);
+        std::lock_guard<std::mutex> lock(mutex_);
+        helper_offer_ = HelperOffer{};
+        return false;
+    }
+    LOG_DEBUG("told the clipboard helper to offer the files of another screen");
+    SetTimer(window_, kClipboardWorkerHelperOfferTimer, kClipboardHelperOfferLimitMs, nullptr);
+    return true;
+}
+
+void MSWindowsClipboardWorker::on_helper_offer_result(const COPYDATASTRUCT* data)
+{
+    std::uint64_t hash = 0;
+    auto result = ClipboardHelperOfferResult::Failed;
+    if (!decode_clipboard_helper_offer_result(data->lpData, data->cbData, hash, result)) {
+        LOG_WARN("ignoring a malformed answer from the clipboard helper");
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (helper_offer_.state != HelperOffer::State::Pending ||
+            helper_offer_.offer.hash != hash) {
+            LOG_DEBUG("ignoring a late answer from the clipboard helper");
+            return;
+        }
+    }
+    finish_helper_offer(result);
+}
+
+void MSWindowsClipboardWorker::finish_helper_offer(ClipboardHelperOfferResult result)
+{
+    KillTimer(window_, kClipboardWorkerHelperOfferTimer);
+    Command command = std::move(helper_command_);
+    helper_command_ = Command{};
+    UINT delay_ms = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const bool discarded = helper_offer_.discarded;
+        if (result == ClipboardHelperOfferResult::Placed) {
+            helper_offer_.state = HelperOffer::State::Placed;
+        }
+        else {
+            helper_offer_ = HelperOffer{};
+            if (result == ClipboardHelperOfferResult::Failed ||
+                command.placements >= kClipboardHelperMaxPlacements) {
+                command.without_helper = true;
+            }
+            else {
+                // the clipboard has changed. if the user has copied something, the screen is about
+                // to notice it and to call discard_updates().
+                delay_ms = kClipboardHelperOfferRetryMs;
+            }
+            if (!discarded && commands_.empty()) {
+                commands_.push_front(std::move(command));
+            }
+        }
+    }
+    if (result == ClipboardHelperOfferResult::Placed) {
+        last_applied_.reset();
+    }
+    if (delay_ms != 0) {
+        SetTimer(window_, kClipboardWorkerRetryTimer, delay_ms, nullptr);
+    }
+    else {
+        post(kClipboardWorkerMsgCommands);
+    }
+}
+
 void MSWindowsClipboardWorker::reset_offer()
 {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -772,12 +982,7 @@ void MSWindowsClipboardWorker::remember_file_paths(std::uint64_t hash,
                                                    std::vector<fs::path> paths)
 {
     std::lock_guard<std::mutex> lock(mutex_);
-    file_paths_[hash] = std::move(paths);
-    file_paths_order_.push_back(hash);
-    while (file_paths_order_.size() > kClipboardRememberedFileLists) {
-        file_paths_.erase(file_paths_order_.front());
-        file_paths_order_.pop_front();
-    }
+    file_paths_.put(hash, std::move(paths));
 }
 
 std::string MSWindowsClipboardWorker::files_of(const MarshalledClipboardPtr& data)
@@ -801,17 +1006,17 @@ bool MSWindowsClipboardWorker::get_file(std::uint64_t hash, std::uint32_t index,
                                         std::uint64_t& size) const
 {
     std::lock_guard<std::mutex> lock(mutex_);
-    auto listed = file_paths_.find(hash);
-    if (listed != file_paths_.end()) {
-        if (index >= listed->second.size() || listed->second[index].empty()) {
+    const std::vector<fs::path>* listed = file_paths_.find(hash);
+    if (listed != nullptr) {
+        if (index >= listed->size() || (*listed)[index].empty()) {
             return false;
         }
         std::error_code ec;
-        std::uint64_t file_size = fs::file_size(listed->second[index], ec);
+        std::uint64_t file_size = fs::file_size((*listed)[index], ec);
         if (ec) {
             return false;
         }
-        path = listed->second[index];
+        path = (*listed)[index];
         size = file_size;
         return true;
     }
@@ -833,6 +1038,12 @@ fs::path MSWindowsClipboardWorker::kept_file_path(std::uint64_t hash, std::uint3
 
 void MSWindowsClipboardWorker::file_chunk(const ClipboardFileChunkInfo& chunk)
 {
+    if (chunk.part) {
+        // only the helper asks for parts of files
+        file_link_->send(chunk);
+        return;
+    }
+
     std::function<void(const ClipboardTransferProgress&)> callback;
     ClipboardTransferProgress progress;
     bool report = false;
@@ -1049,12 +1260,7 @@ void MSWindowsClipboardWorker::finish_file_fetch(bool ok)
     offer_.fetching_files = false;
     if (ok) {
         MSWindowsClipboardFileConverter::register_received_files(fetch_.listing, fetch_.directory);
-        file_paths_[fetch_.hash] = fetch_.paths;
-        file_paths_order_.push_back(fetch_.hash);
-        while (file_paths_order_.size() > kClipboardRememberedFileLists) {
-            file_paths_.erase(file_paths_order_.front());
-            file_paths_order_.pop_front();
-        }
+        file_paths_.put(fetch_.hash, fetch_.paths);
         offer_.files_ready = true;
         LOG_INFO("received %s from another screen", describe_clipboard_files(fetch_.list).c_str());
     }
@@ -1269,7 +1475,7 @@ void MSWindowsClipboardWorker::render_all_formats()
 
 void MSWindowsClipboardWorker::start_helper()
 {
-    if (!MSWindowsLocalPeer::running_elevated()) {
+    if (!start_program_ && !MSWindowsLocalPeer::running_elevated()) {
         LOG_DEBUG("not starting the clipboard helper, this process is not elevated");
         return;
     }
@@ -1277,7 +1483,7 @@ void MSWindowsClipboardWorker::start_helper()
         LOG_WARN("not starting the clipboard helper again, it keeps exiting");
         return;
     }
-    if (!MSWindowsLocalPeer::console_user_present()) {
+    if (!start_program_ && !MSWindowsLocalPeer::console_user_present()) {
         // The service starts this program with the computer, before anybody signs in.
         // check_helper() tries again until somebody has.
         if (!helper_waits_for_user_) {
@@ -1293,8 +1499,10 @@ void MSWindowsClipboardWorker::start_helper()
     std::string program = MSWindowsLocalPeer::program_directory() + "\\" +
                           fs::path(kClipboardHelperProgram).u8string();
     std::string command = "\"" + program + "\" " + std::to_string(GetCurrentProcessId()) + " " +
-                          std::to_string(reinterpret_cast<std::uintptr_t>(window_));
-    helper_process_ = MSWindowsLocalPeer::start_as_console_user(command);
+                          std::to_string(reinterpret_cast<std::uintptr_t>(window_)) + " " +
+                          std::to_string(reinterpret_cast<std::uintptr_t>(file_link_->window()));
+    helper_process_ = start_program_ ? start_program_(command)
+                                     : MSWindowsLocalPeer::start_as_console_user(command);
     if (helper_process_ == nullptr) {
         LOG_WARN("cannot start the clipboard helper %s", program.c_str());
         return;
@@ -1318,11 +1526,18 @@ void MSWindowsClipboardWorker::stop_helper()
     if (WaitForSingleObject(helper_process_, 1000) != WAIT_OBJECT_0) {
         TerminateProcess(helper_process_, 0);
     }
+    forget_helper();
+}
+
+void MSWindowsClipboardWorker::forget_helper()
+{
     CloseHandle(helper_process_);
     helper_process_ = nullptr;
     helper_window_ = nullptr;
+    helper_file_window_ = nullptr;
     helper_pid_ = 0;
     helper_capture_expected_ = false;
+    file_link_->set_helper(nullptr);
 }
 
 bool MSWindowsClipboardWorker::helper_running() const
@@ -1340,11 +1555,7 @@ void MSWindowsClipboardWorker::check_helper()
         return;
     }
     LOG_WARN("the clipboard helper exited, starting it again");
-    CloseHandle(helper_process_);
-    helper_process_ = nullptr;
-    helper_window_ = nullptr;
-    helper_pid_ = 0;
-    helper_capture_expected_ = false;
+    forget_helper();
     start_helper();
 }
 
@@ -1368,7 +1579,8 @@ void MSWindowsClipboardWorker::on_helper_hello(const COPYDATASTRUCT* data)
 {
     std::uint64_t window = 0;
     std::uint32_t pid = 0;
-    if (!decode_clipboard_helper_hello(data->lpData, data->cbData, window, pid)) {
+    std::uint64_t file_window = 0;
+    if (!decode_clipboard_helper_hello(data->lpData, data->cbData, window, pid, file_window)) {
         LOG_WARN("ignoring a malformed hello from a clipboard helper");
         return;
     }
@@ -1378,7 +1590,31 @@ void MSWindowsClipboardWorker::on_helper_hello(const COPYDATASTRUCT* data)
         return;
     }
     helper_window_ = reinterpret_cast<HWND>(static_cast<std::uintptr_t>(window));
+    helper_file_window_ = reinterpret_cast<HWND>(static_cast<std::uintptr_t>(file_window));
+    DWORD owner = 0;
+    if (helper_file_window_ != nullptr &&
+        (GetWindowThreadProcessId(helper_file_window_, &owner) == 0 || owner != pid)) {
+        LOG_WARN("the window that the clipboard helper wants files in is not its own");
+        helper_file_window_ = nullptr;
+    }
+    file_link_->set_helper(helper_file_window_);
     LOG_DEBUG("the clipboard helper is ready");
+
+    // Files that are on the clipboard already, e.g. because they were offered before anybody had
+    // signed in, are better off with the helper.
+    if (GetClipboardOwner() == window_) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (commands_.empty() && offer_.active && !offer_.files_ready) {
+            Command command;
+            command.kind = Command::Kind::Offer;
+            command.offer = offer_.offer;
+            command.data = offer_.data;
+            if (helper_can_offer(command)) {
+                commands_.push_back(std::move(command));
+            }
+        }
+    }
+    post(kClipboardWorkerMsgCommands);
 }
 
 void MSWindowsClipboardWorker::on_helper_paths(const COPYDATASTRUCT* data)
@@ -1567,20 +1803,21 @@ void MSWindowsClipboardWorker::capture_locally()
             }
         }
         has_files = clipboard.has(IClipboard::kFiles);
+        if (has_files && listed_paths.empty()) {
+            MSWindowsClipboardFileConverter::take_listed_paths(clipboard.get(IClipboard::kFiles),
+                                                               listed_paths);
+        }
+        if (!listed_paths.empty()) {
+            clipboard.add(IClipboard::kFileTimes, marshall_clipboard_file_times(listed_paths));
+        }
         clipboard.close();
     }
 
     auto data = marshall_clipboard(clipboard);
 
     // where the files that the contents list are, so that they can be sent when pasted
-    if (has_files) {
-        std::string listing = files_of(data);
-        if (listed_paths.empty() && !listing.empty()) {
-            MSWindowsClipboardFileConverter::take_listed_paths(listing, listed_paths);
-        }
-        if (!listed_paths.empty()) {
-            remember_file_paths(data->hash(), std::move(listed_paths));
-        }
+    if (!listed_paths.empty()) {
+        remember_file_paths(data->hash(), std::move(listed_paths));
     }
 
     if (data->size() <= 4 && user_files.empty() &&

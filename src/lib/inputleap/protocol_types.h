@@ -252,7 +252,7 @@ extern const char*        kMsgDClipboard;
 // clipboard offer:  primary <-> secondary
 // announces the contents of a clipboard without sending them.  only used once
 // kClipboardCapOffers has been negotiated.  $1 = clipboard identifier, $2 = sequence number
-// (as for kMsgDClipboard), $3 = flags (kClipboardOfferDataFollows), $4 = formats present
+// (as for kMsgDClipboard), $3 = flags (kClipboardOffer*), $4 = formats present
 // (bit 1 << IClipboard::EFormat for each format), $5 = size of the marshalled contents,
 // $6 = high and $7 = low 32 bits of the hash of the marshalled contents
 // (MarshalledClipboard::hash()).
@@ -301,6 +301,13 @@ extern const char*        kMsgDMonitors;
 // index of the file in the list, $5 and $6 = high and low 32 bits of the offset from which
 // the contents are wanted.
 extern const char*        kMsgQClipboardFile;
+
+// clipboard file part request:  primary <-> secondary
+// like kMsgQClipboardFile, but asks for a part of the file only.  the parts are sent in the order
+// of the requests and every request is answered, also after other contents have been offered, so
+// that a paste that is under way can go on.  only used for files that were offered with
+// kClipboardOfferFileParts.  $1 to $6 as for kMsgQClipboardFile, $7 = the length of the part.
+extern const char*        kMsgQClipboardFilePart;
 
 // client data:  secondary -> primary
 // $1 = coordinate of leftmost pixel on secondary screen,

@@ -196,6 +196,19 @@ void PrimaryClient::provideClipboardFileUnavailable(ClipboardID, std::uint64_t h
     m_screen->clipboardFileChunk(chunk);
 }
 
+void PrimaryClient::provideClipboardFilePartUnavailable(const ClipboardFileRequestInfo& request,
+                                                        bool lost)
+{
+    ClipboardFileChunkInfo chunk;
+    chunk.hash = request.hash;
+    chunk.index = request.index;
+    chunk.offset = request.offset;
+    chunk.part = true;
+    chunk.unavailable = true;
+    chunk.lost = lost;
+    m_screen->clipboardFileChunk(chunk);
+}
+
 bool PrimaryClient::supportsClipboardOffers() const
 {
     return m_screen->supportsClipboardOffers();

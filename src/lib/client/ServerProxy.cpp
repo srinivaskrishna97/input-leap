@@ -80,6 +80,7 @@ ServerProxy::ServerProxy(Client* client, inputleap::IStream* stream, IEventQueue
             info.hash = header.hash;
             info.index = header.file_index;
             info.offset = offset;
+            info.part = header.file_part;
             info.data = chunk;
             m_client->clipboardFileChunk(info);
             return true;
@@ -333,7 +334,12 @@ ServerProxy::EResult ServerProxy::parseMessage(const std::uint8_t* code)
 
     else if (memcmp(code, kMsgQClipboardFile, 4) == 0 &&
              (m_clipboardCaps & kClipboardCapFileStreaming) != 0) {
-        clipboardFileRequest();
+        clipboardFileRequest(false);
+    }
+
+    else if (memcmp(code, kMsgQClipboardFilePart, 4) == 0 &&
+             (m_clipboardCaps & kClipboardCapFileStreaming) != 0) {
+        clipboardFileRequest(true);
     }
 
     else if (memcmp(code, kMsgDClipboardData, 4) == 0 &&
@@ -420,6 +426,9 @@ void ServerProxy::onClipboardOffered(ClipboardID id, const ClipboardOffer& offer
 
     // data of older contents of this clipboard is outdated now
     m_clipboardStreamer->cancel(id);
+    if (offer.file_parts) {
+        flags |= kClipboardOfferFileParts;
+    }
     ProtocolUtil::writef(m_stream, kMsgDClipboardOffer, id, m_seqNum, flags, offer.formats,
                          offer.size, static_cast<std::uint32_t>(offer.hash >> 32),
                          static_cast<std::uint32_t>(offer.hash));
@@ -434,12 +443,19 @@ void ServerProxy::onClipboardAge(ClipboardID id, std::uint32_t age_ms)
     ProtocolUtil::writef(m_stream, kMsgDClipboardAge, id, age_ms);
 }
 
-void ServerProxy::clipboardFileRequest()
+void ServerProxy::clipboardFileRequest(bool part)
 {
     ClipboardID id;
-    std::uint32_t hashHigh, hashLow, index, offsetHigh, offsetLow;
-    if (!ProtocolUtil::readf(m_stream, kMsgQClipboardFile + 4, &id, &hashHigh, &hashLow, &index,
-                             &offsetHigh, &offsetLow)) {
+    std::uint32_t hashHigh, hashLow, index, offsetHigh, offsetLow, length = 0;
+    if (part) {
+        if (!ProtocolUtil::readf(m_stream, kMsgQClipboardFilePart + 4, &id, &hashHigh, &hashLow,
+                                 &index, &offsetHigh, &offsetLow, &length) ||
+            length == 0) {
+            return;
+        }
+    }
+    else if (!ProtocolUtil::readf(m_stream, kMsgQClipboardFile + 4, &id, &hashHigh, &hashLow,
+                                  &index, &offsetHigh, &offsetLow)) {
         return;
     }
     if (id >= kClipboardEnd) {
@@ -450,8 +466,11 @@ void ServerProxy::clipboardFileRequest()
     request.hash = (static_cast<std::uint64_t>(hashHigh) << 32) | hashLow;
     request.index = index;
     request.offset = (static_cast<std::uint64_t>(offsetHigh) << 32) | offsetLow;
-    LOG_DEBUG("recv request for shared file %u from offset %llu", index,
-              static_cast<unsigned long long>(request.offset));
+    request.length = length;
+    if (request.offset == 0) {
+        // the parts that follow would only fill the log
+        LOG_DEBUG("recv request for shared file %u", index);
+    }
     m_client->clipboardFileRequested(id, request);
 }
 
@@ -465,8 +484,17 @@ void ServerProxy::requestClipboardFile(const ClipboardFileRequestInfo& request)
         m_client->clipboardFileChunk(chunk);
         return;
     }
-    LOG_DEBUG("requesting shared file %u from offset %llu", request.index,
-              static_cast<unsigned long long>(request.offset));
+    if (request.offset == 0) {
+        LOG_DEBUG("requesting shared file %u", request.index);
+    }
+    if (request.length != 0) {
+        ProtocolUtil::writef(m_stream, kMsgQClipboardFilePart, request.id,
+                             static_cast<std::uint32_t>(request.hash >> 32),
+                             static_cast<std::uint32_t>(request.hash), request.index,
+                             static_cast<std::uint32_t>(request.offset >> 32),
+                             static_cast<std::uint32_t>(request.offset), request.length);
+        return;
+    }
     ProtocolUtil::writef(m_stream, kMsgQClipboardFile, request.id,
                          static_cast<std::uint32_t>(request.hash >> 32),
                          static_cast<std::uint32_t>(request.hash), request.index,
@@ -477,6 +505,12 @@ void ServerProxy::requestClipboardFile(const ClipboardFileRequestInfo& request)
 void ServerProxy::provideClipboardFile(ClipboardID id, const ClipboardFileRequestInfo& request,
                                        const fs::path& path, std::uint64_t size)
 {
+    if (request.length != 0) {
+        m_clipboardStreamer->send_file_part(
+            id, make_clipboard_file_part_header(request, true).format(), path, request.offset,
+            request.length);
+        return;
+    }
     std::uint64_t remaining = size - request.offset;
     auto header = make_clipboard_file_header(request.hash, request.index, request.offset,
                                              remaining);
@@ -491,6 +525,12 @@ void ServerProxy::provideClipboardFileUnavailable(ClipboardID id, std::uint64_t 
     auto header = make_unavailable_clipboard_file_header(hash, index);
     m_clipboardStreamer->send_encoded(id, 0, header.format(),
                                       std::make_shared<const std::string>());
+}
+
+void ServerProxy::provideClipboardFilePartUnavailable(const ClipboardFileRequestInfo& request)
+{
+    m_clipboardStreamer->send_part(
+        request.id, make_clipboard_file_part_header(request, false).format(), nullptr);
 }
 
 void ServerProxy::requestClipboardData(ClipboardID id, const ClipboardOffer& offer)
@@ -536,6 +576,7 @@ void ServerProxy::clipboardOffer()
     offer.formats = formats;
     offer.size = size;
     offer.hash = (static_cast<std::uint64_t>(hashHigh) << 32) | hashLow;
+    offer.file_parts = (flags & kClipboardOfferFileParts) != 0;
     LOG_DEBUG("recv clipboard %d offer size=%u flags=0x%x", id, size, flags);
 
     // forward
@@ -587,6 +628,7 @@ void ServerProxy::clipboardData()
         info.hash = m_clipboardReceiver.header().hash;
         info.index = m_clipboardReceiver.header().file_index;
         info.offset = m_clipboardReceiver.header().file_offset + m_clipboardReceiver.received();
+        info.part = m_clipboardReceiver.header().file_part;
         info.complete = status == ClipboardTransferReceiver::Status::Complete;
         info.unavailable = !info.complete;
         m_client->clipboardFileChunk(info);

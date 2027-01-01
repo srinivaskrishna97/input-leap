@@ -87,6 +87,13 @@ public:
     */
     bool getFormatForWin32(UINT win32Format, EFormat& format) const;
 
+    //! Convert data to the Windows clipboard format that it is stored in
+    /*!
+    Returns the data in the format getWin32Format(format), allocated by GlobalAlloc(), or nullptr
+    if that is not possible.  The clipboard is not touched.
+    */
+    HANDLE convertToWin32(EFormat format, const std::string& data) const;
+
     //! Announce a format without its data
     /*!
     Puts \c format on the clipboard without data (delayed rendering). The owner of the

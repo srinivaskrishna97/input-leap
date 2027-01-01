@@ -67,6 +67,7 @@ public:
         kTiff,            //!< TIFF format
         kWebp,            //!< WEBP format
         kFiles,           //!< Files and directories, see ClipboardFiles.h
+        kFileTimes,       //!< When the files of kFiles were changed, see ClipboardFiles.h
         kNumFormats        //!< The number of clipboard formats
     };
 

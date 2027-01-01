@@ -115,23 +115,161 @@ bool decode_clipboard_sequence(const void* bytes, std::size_t size, std::uint32_
     return true;
 }
 
-std::string encode_clipboard_helper_hello(std::uint64_t window, std::uint32_t pid)
+std::string encode_clipboard_helper_hello(std::uint64_t window, std::uint32_t pid,
+                                          std::uint64_t file_window)
 {
     std::string out;
     put_le(out, window, 8);
     put_le(out, pid, 4);
+    put_le(out, file_window, 8);
     return out;
 }
 
 bool decode_clipboard_helper_hello(const void* bytes, std::size_t size, std::uint64_t& window,
-                                   std::uint32_t& pid)
+                                   std::uint32_t& pid, std::uint64_t& file_window)
 {
-    if (bytes == nullptr || size != 12) {
+    if (bytes == nullptr || size != 20) {
         return false;
     }
     const auto* p = static_cast<const unsigned char*>(bytes);
     window = get_le(p, 8);
     pid = static_cast<std::uint32_t>(get_le(p + 8, 4));
+    file_window = get_le(p + 12, 8);
+    return true;
+}
+
+std::string encode_clipboard_helper_offer(std::uint32_t sequence, std::uint64_t hash,
+                                          const std::string& contents)
+{
+    std::string out;
+    out.reserve(12 + contents.size());
+    put_le(out, sequence, 4);
+    put_le(out, hash, 8);
+    out.append(contents);
+    return out;
+}
+
+bool decode_clipboard_helper_offer(const void* bytes, std::size_t size, std::uint32_t& sequence,
+                                   std::uint64_t& hash, std::string& contents)
+{
+    if (bytes == nullptr || size < 12) {
+        return false;
+    }
+    const auto* p = static_cast<const unsigned char*>(bytes);
+    sequence = static_cast<std::uint32_t>(get_le(p, 4));
+    hash = get_le(p + 4, 8);
+    contents.assign(reinterpret_cast<const char*>(p + 12), size - 12);
+    return true;
+}
+
+std::string encode_clipboard_helper_offer_result(std::uint64_t hash,
+                                                 ClipboardHelperOfferResult result)
+{
+    std::string out;
+    put_le(out, hash, 8);
+    put_le(out, static_cast<std::uint64_t>(result), 1);
+    return out;
+}
+
+bool decode_clipboard_helper_offer_result(const void* bytes, std::size_t size,
+                                          std::uint64_t& hash, ClipboardHelperOfferResult& result)
+{
+    if (bytes == nullptr || size != 9) {
+        return false;
+    }
+    const auto* p = static_cast<const unsigned char*>(bytes);
+    if (p[8] > static_cast<unsigned char>(ClipboardHelperOfferResult::Failed)) {
+        return false;
+    }
+    hash = get_le(p, 8);
+    result = static_cast<ClipboardHelperOfferResult>(p[8]);
+    return true;
+}
+
+std::string encode_clipboard_file_request(const ClipboardFileRequestInfo& request)
+{
+    std::string out;
+    put_le(out, request.hash, 8);
+    put_le(out, request.index, 4);
+    put_le(out, request.offset, 8);
+    put_le(out, request.length, 4);
+    return out;
+}
+
+bool decode_clipboard_file_request(const void* bytes, std::size_t size,
+                                   ClipboardFileRequestInfo& request)
+{
+    if (bytes == nullptr || size != 24) {
+        return false;
+    }
+    const auto* p = static_cast<const unsigned char*>(bytes);
+    ClipboardFileRequestInfo result;
+    result.hash = get_le(p, 8);
+    result.index = static_cast<std::uint32_t>(get_le(p + 8, 4));
+    result.offset = get_le(p + 12, 8);
+    result.length = static_cast<std::uint32_t>(get_le(p + 20, 4));
+    if (result.length == 0 || result.length > kClipboardFilePartMaxSize) {
+        return false;
+    }
+    request = result;
+    return true;
+}
+
+std::string encode_clipboard_file_chunk(const ClipboardFileChunkInfo& chunk)
+{
+    std::string out;
+    out.reserve(21 + chunk.data.size());
+    put_le(out, chunk.hash, 8);
+    put_le(out, chunk.index, 4);
+    put_le(out, chunk.offset, 8);
+    put_le(out, (chunk.complete ? 1u : 0u) | (chunk.unavailable ? 2u : 0u) |
+                (chunk.lost ? 4u : 0u), 1);
+    out.append(chunk.data);
+    return out;
+}
+
+bool decode_clipboard_file_chunk(const void* bytes, std::size_t size,
+                                 ClipboardFileChunkInfo& chunk)
+{
+    if (bytes == nullptr || size < 21) {
+        return false;
+    }
+    const auto* p = static_cast<const unsigned char*>(bytes);
+    chunk.hash = get_le(p, 8);
+    chunk.index = static_cast<std::uint32_t>(get_le(p + 8, 4));
+    chunk.offset = get_le(p + 12, 8);
+    chunk.part = true;
+    chunk.complete = (p[20] & 1u) != 0;
+    chunk.unavailable = (p[20] & 2u) != 0;
+    chunk.lost = (p[20] & 4u) != 0;
+    chunk.data.assign(reinterpret_cast<const char*>(p + 21), size - 21);
+    return true;
+}
+
+std::string encode_clipboard_progress(const ClipboardTransferProgress& progress)
+{
+    std::string out;
+    put_le(out, static_cast<std::uint64_t>(progress.state), 1);
+    put_le(out, progress.received, 8);
+    put_le(out, progress.total, 8);
+    put_le(out, progress.formats, 4);
+    return out;
+}
+
+bool decode_clipboard_progress(const void* bytes, std::size_t size,
+                               ClipboardTransferProgress& progress)
+{
+    if (bytes == nullptr || size != 21) {
+        return false;
+    }
+    const auto* p = static_cast<const unsigned char*>(bytes);
+    if (p[0] > static_cast<unsigned char>(ClipboardTransferProgress::State::Failed)) {
+        return false;
+    }
+    progress.state = static_cast<ClipboardTransferProgress::State>(p[0]);
+    progress.received = get_le(p + 1, 8);
+    progress.total = get_le(p + 9, 8);
+    progress.formats = static_cast<std::uint32_t>(get_le(p + 17, 4));
     return true;
 }
 

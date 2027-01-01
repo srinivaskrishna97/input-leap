@@ -173,6 +173,11 @@ MSWindowsScreen::MSWindowsScreen(
                           [this](const auto& e){ handle_clipboard_data_needed(e); });
     m_events->add_handler(EventType::CLIPBOARD_FILE_REQUESTED, m_clipboardWorker->event_target(),
                           [this](const auto& e){ handle_clipboard_file_needed(e); });
+    m_events->add_handler(EventType::CLIPBOARD_TRANSFER_PROGRESS, m_clipboardWorker->event_target(),
+                          [this](const auto& e) {
+        setClipboardTransferProgress(
+            e.template get_data_as<ClipboardTransferProgressInfo>().progress);
+    });
     m_clipboardWorker->set_progress_callback([this](const ClipboardTransferProgress& progress) {
         setClipboardTransferProgress(progress);
     });
@@ -201,6 +206,8 @@ MSWindowsScreen::~MSWindowsScreen()
     m_events->remove_handler(EventType::CLIPBOARD_DATA_REQUESTED,
                              m_clipboardWorker->event_target());
     m_events->remove_handler(EventType::CLIPBOARD_FILE_REQUESTED,
+                             m_clipboardWorker->event_target());
+    m_events->remove_handler(EventType::CLIPBOARD_TRANSFER_PROGRESS,
                              m_clipboardWorker->event_target());
     m_clipboardWorker.reset();
 

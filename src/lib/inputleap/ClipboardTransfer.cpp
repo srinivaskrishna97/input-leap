@@ -32,6 +32,7 @@ namespace {
 
 constexpr int kClipboardTransferHeaderVersion = 1;
 constexpr int kClipboardFileTransferHeaderVersion = 2;
+constexpr int kClipboardFilePartTransferHeaderVersion = 3;
 
 // A piece of a file is never larger than this, so a bogus header cannot make the receiver
 // wait for more than that.
@@ -74,9 +75,10 @@ std::string ClipboardTransferHeader::format() const
 
     std::ostringstream out;
     if (kind == Kind::File) {
-        out << kClipboardFileTransferHeaderVersion << ' ' << static_cast<std::uint32_t>(encoding)
-            << ' ' << encoded_size << ' ' << size << ' ' << hash_text << ' ' << file_index << ' '
-            << file_offset;
+        out << (file_part ? kClipboardFilePartTransferHeaderVersion
+                          : kClipboardFileTransferHeaderVersion)
+            << ' ' << static_cast<std::uint32_t>(encoding) << ' ' << encoded_size << ' ' << size
+            << ' ' << hash_text << ' ' << file_index << ' ' << file_offset;
         return out.str();
     }
     out << kClipboardTransferHeaderVersion << ' ' << static_cast<std::uint32_t>(encoding) << ' '
@@ -109,6 +111,18 @@ ClipboardTransferHeader make_unavailable_clipboard_file_header(std::uint64_t has
     return header;
 }
 
+ClipboardTransferHeader make_clipboard_file_part_header(const ClipboardFileRequestInfo& request,
+                                                        bool available)
+{
+    auto header = available ? make_clipboard_file_header(request.hash, request.index,
+                                                         request.offset, request.length)
+                            : make_unavailable_clipboard_file_header(request.hash, request.index);
+    header.file_offset = request.offset;
+    header.size = request.length;
+    header.file_part = true;
+    return header;
+}
+
 bool ClipboardTransferHeader::parse(const std::string& text, ClipboardTransferHeader& header)
 {
     std::istringstream in(text);
@@ -122,8 +136,13 @@ bool ClipboardTransferHeader::parse(const std::string& text, ClipboardTransferHe
     if (!(in >> version >> encoding >> encoded_size >> size >> hash_text)) {
         return false;
     }
-    if (version == kClipboardFileTransferHeaderVersion) {
+    const bool file_part = version == kClipboardFilePartTransferHeaderVersion;
+    const bool file = file_part || version == kClipboardFileTransferHeaderVersion;
+    if (file) {
         if (!(in >> file_index >> file_offset)) {
+            return false;
+        }
+        if (file_part && size > kClipboardFilePartMaxSize) {
             return false;
         }
         // pieces of files are not compressed
@@ -151,15 +170,15 @@ bool ClipboardTransferHeader::parse(const std::string& text, ClipboardTransferHe
         return false;
     }
 
-    header.kind = version == kClipboardFileTransferHeaderVersion
-                      ? ClipboardTransferHeader::Kind::File
-                      : ClipboardTransferHeader::Kind::Contents;
+    header.kind = file ? ClipboardTransferHeader::Kind::File
+                       : ClipboardTransferHeader::Kind::Contents;
     header.encoding = static_cast<ClipboardEncoding>(encoding);
     header.encoded_size = encoded_size;
     header.size = size;
     header.hash = hash;
     header.file_index = file_index;
     header.file_offset = file_offset;
+    header.file_part = file_part;
     return true;
 }
 

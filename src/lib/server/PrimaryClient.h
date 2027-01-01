@@ -140,6 +140,8 @@ public:
     void setClipboardOffer(ClipboardID id, const ClipboardOffer& offer) override;
     void provideClipboardData(ClipboardID id, const MarshalledClipboardPtr& data) override;
     void provideClipboardUnavailable(ClipboardID id, const ClipboardOffer& offer) override;
+    void provideClipboardFilePartUnavailable(const ClipboardFileRequestInfo& request,
+                                             bool lost) override;
     void provideClipboardFileUnavailable(ClipboardID id, std::uint64_t hash,
                                          std::uint32_t index) override;
     bool supportsClipboardFiles() const override { return true; }

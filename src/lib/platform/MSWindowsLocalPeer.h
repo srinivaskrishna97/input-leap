@@ -51,6 +51,9 @@ public:
     /// The folder of the running program.
     static std::string program_directory();
 
+    /// The file name of the program that a process runs, or "an unknown program".
+    static std::string program_name(unsigned long pid);
+
     /// Whether this process runs with high or system integrity, e.g. started by the service.
     static bool running_elevated();
 

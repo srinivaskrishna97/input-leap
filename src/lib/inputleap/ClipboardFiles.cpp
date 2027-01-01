@@ -491,6 +491,37 @@ bool read_clipboard_file_listing(const std::vector<fs::path>& paths, std::string
     return true;
 }
 
+std::string marshall_clipboard_file_times(const std::vector<fs::path>& file_paths)
+{
+    std::string out;
+    out.reserve(file_paths.size() * 8);
+    for (const auto& path : file_paths) {
+        std::uint64_t time = 0;
+        if (!path.empty()) {
+            std::error_code ec;
+            auto changed = fs::last_write_time(path, ec);
+            if (!ec) {
+                time = static_cast<std::uint64_t>(changed.time_since_epoch().count());
+            }
+        }
+        put_u64(out, time);
+    }
+    return out;
+}
+
+std::vector<std::uint64_t> parse_clipboard_file_times(const std::string& data, std::size_t count)
+{
+    std::vector<std::uint64_t> times;
+    if (data.size() / 8 != count || data.size() % 8 != 0) {
+        return times;
+    }
+    times.reserve(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        times.push_back(get_u64(data.data() + i * 8));
+    }
+    return times;
+}
+
 std::vector<fs::path> write_clipboard_files(const std::string& data, const fs::path& directory)
 {
     ClipboardFileList list;

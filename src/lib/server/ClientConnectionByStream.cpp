@@ -166,6 +166,14 @@ void ClientConnectionByStream::send_clipboard_data_request(ClipboardID id, std::
 
 void ClientConnectionByStream::send_clipboard_file_request(const ClipboardFileRequestInfo& request)
 {
+    if (request.length != 0) {
+        ProtocolUtil::writef(stream_.get(), kMsgQClipboardFilePart, request.id,
+                             static_cast<std::uint32_t>(request.hash >> 32),
+                             static_cast<std::uint32_t>(request.hash), request.index,
+                             static_cast<std::uint32_t>(request.offset >> 32),
+                             static_cast<std::uint32_t>(request.offset), request.length);
+        return;
+    }
     ProtocolUtil::writef(stream_.get(), kMsgQClipboardFile, request.id,
                          static_cast<std::uint32_t>(request.hash >> 32),
                          static_cast<std::uint32_t>(request.hash), request.index,

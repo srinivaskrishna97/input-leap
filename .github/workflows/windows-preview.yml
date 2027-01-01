@@ -85,9 +85,8 @@ jobs:
           path: .\build\input-leap-install
           if-no-files-found: error
 
-      # recreates pastes of contents that never arrive, which takes a real Windows clipboard, and
-      # checks which commands the service accepts.  comes last, so that the installer can be
-      # downloaded even if a test fails.
+      # copies and pastes with a real Windows clipboard, files too, and checks which commands the
+      # service accepts.  comes last, so that the installer can be downloaded even if a test fails.
       - name: Run the tests for Windows
         timeout-minutes: 10
         run: |
@@ -99,15 +98,17 @@ jobs:
 
           # newer versions of PowerShell may stop here if a test fails, before it is reported
           $PSNativeCommandUseErrorActionPreference = $false
-          & $tests.FullName '--gtest_filter=MSWindowsClipboardWorkerTests.*:ServerClipboardTests.*:ServiceCommandTests.*' 2>&1 | Tee-Object -FilePath tests.log
+          & $tests.FullName '--gtest_filter=*Clipboard*:RecentValuesTests.*:ServiceCommandTests.*' 2>&1 | Tee-Object -FilePath tests.log
           $code = $LASTEXITCODE
 
           # the job logs need a login to read, so show the outcome as annotations
+          # only about 4000 characters of an annotation are kept, so the most important comes first
+          function Get-Start([string]$text) { $text.Substring(0, [Math]::Min(3900, $text.Length)) }
           [string[]]$lines = @(Get-Content tests.log | ForEach-Object { $_ -replace '%', '%25' })
-          $results = @($lines -match '^\[ +(OK|PASSED|FAILED) +\]')
-          "::notice title=Windows tests::" + ($results -join '%0A')
+          $results = @($lines -match '^\[ +(PASSED|FAILED|NOTE) +\]') + @($lines -match '^\[ +OK +\] .*Windows')
+          "::notice title=Windows tests::" + (Get-Start ($results -join '%0A'))
           if ($code -ne 0 -or @($results -match '^\[ +PASSED +\] [1-9]').Count -eq 0) {
-            # only about 4000 characters of an annotation are kept, so leave out what went well
+            # leave out what went well
             function Get-End([string]$text) { $text.Substring([Math]::Max(0, $text.Length - 3900)) }
             $report = @($lines -notmatch '^\[(\d{4}-| +(RUN|OK) |-)')
             "::error title=Windows tests failed with exit code ${code}::" + (Get-End ($report -join '%0A'))

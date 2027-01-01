@@ -81,6 +81,10 @@ public:
     void requestClipboardFile(const ClipboardFileRequestInfo& request) override;
     void provideClipboardFile(ClipboardID id, const ClipboardFileRequestInfo& request,
                               const fs::path& path, std::uint64_t size) override;
+    void provideClipboardFilePart(const ClipboardFileRequestInfo& request,
+                                  std::string data) override;
+    void provideClipboardFilePartUnavailable(const ClipboardFileRequestInfo& request,
+                                             bool lost) override;
     void provideClipboardFileUnavailable(ClipboardID id, std::uint64_t hash,
                                          std::uint32_t index) override;
     void setClipboardOffer(ClipboardID id, const ClipboardOffer& offer) override;
@@ -120,7 +124,7 @@ private:
     bool recvClipboardData();
     bool recvClipboardAge();
     bool recvMonitors();
-    bool recvClipboardFileRequest();
+    bool recvClipboardFileRequest(bool part);
 
     void sendClipboardOffer(ClipboardID id, const ClipboardOffer& offer, std::uint32_t flags);
     void sendClipboardTransfer(ClipboardID id, const ClipboardTransferPayload& payload);

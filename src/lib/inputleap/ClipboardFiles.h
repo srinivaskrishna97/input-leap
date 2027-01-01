@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include "inputleap/IClipboard.h"
 #include "io/filesystem.h"
 
 #include <cstdint>
@@ -24,6 +25,10 @@
 #include <vector>
 
 namespace inputleap {
+
+/// The formats that are only for computers that can take files, a bit per IClipboard::EFormat.
+constexpr std::uint32_t kClipboardFileFormats = (1u << IClipboard::kFiles) |
+                                                (1u << IClipboard::kFileTimes);
 
 /// At most this many files and directories are put on the clipboard.
 constexpr std::size_t kClipboardFilesMaxEntries = 10000;
@@ -130,6 +135,19 @@ bool read_clipboard_files(const std::vector<fs::path>& paths, std::uint64_t max_
     computer, or an empty path for a directory. */
 bool read_clipboard_file_listing(const std::vector<fs::path>& paths, std::string& out,
                                  std::vector<fs::path>& file_paths);
+
+/*! The clipboard format IClipboard::kFileTimes, for the files that read_clipboard_file_listing()
+    returned: per entry of the list, a big-endian u64 with the time of the last change of the file,
+    or 0 for a directory or if it is unknown.
+
+    A file may be changed without its size changing. The times make the contents of the clipboard
+    different when it is copied again, so that the other screens don't keep the old one. Versions
+    that don't know the format ignore it. The unit is that of the file system: on Windows it is
+    100 ns since 1601. */
+std::string marshall_clipboard_file_times(const std::vector<fs::path>& file_paths);
+
+/// Returns the times, or an empty vector if \p data does not hold \p count of them.
+std::vector<std::uint64_t> parse_clipboard_file_times(const std::string& data, std::size_t count);
 
 /*! Writes the files of the marshalled list \p data into \p directory, which is created.
     Returns the paths of the top-level entries, or an empty vector if anything failed, in

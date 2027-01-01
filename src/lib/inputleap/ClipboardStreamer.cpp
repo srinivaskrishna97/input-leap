@@ -128,6 +128,35 @@ void ClipboardStreamer::send_encoded(ClipboardID id, std::uint32_t sequence,
     enqueue(std::move(transfer));
 }
 
+void ClipboardStreamer::send_part(ClipboardID id, std::string start_payload,
+                                  std::shared_ptr<const std::string> payload)
+{
+    if (!payload) {
+        payload = std::make_shared<const std::string>();
+    }
+    Transfer transfer;
+    transfer.id = id;
+    transfer.start_payload = std::move(start_payload);
+    transfer.size = payload->size();
+    transfer.encoded = std::move(payload);
+    transfer.part = true;
+    enqueue(std::move(transfer));
+}
+
+void ClipboardStreamer::send_file_part(ClipboardID id, std::string start_payload,
+                                       const fs::path& file, std::uint64_t offset,
+                                       std::uint64_t size)
+{
+    Transfer transfer;
+    transfer.id = id;
+    transfer.start_payload = std::move(start_payload);
+    transfer.file = file;
+    transfer.file_offset = offset;
+    transfer.size = size;
+    transfer.part = true;
+    enqueue(std::move(transfer));
+}
+
 void ClipboardStreamer::cancel()
 {
     transfers_.clear();
@@ -138,7 +167,7 @@ void ClipboardStreamer::cancel()
 void ClipboardStreamer::cancel(ClipboardID id)
 {
     transfers_.erase(std::remove_if(transfers_.begin(), transfers_.end(),
-                                    [id](const Transfer& t) { return t.id == id; }),
+                                    [id](const Transfer& t) { return t.id == id && !t.part; }),
                      transfers_.end());
     if (transfers_.empty()) {
         cancel_fallback_timer();
@@ -168,15 +197,25 @@ void ClipboardStreamer::enqueue(Transfer transfer)
 {
     bool was_idle = transfers_.empty();
 
-    // Newer contents of a clipboard supersede older ones, including a partially sent transfer:
-    // the receiver drops the partial data once it sees the start chunk of the new transfer.
-    transfers_.erase(std::remove_if(transfers_.begin(), transfers_.end(),
-                                    [&](const Transfer& t) { return t.id == transfer.id; }),
-                     transfers_.end());
+    if (transfer.part) {
+        transfers_.push_back(std::move(transfer));
+    }
+    else {
+        // Newer contents of a clipboard supersede older ones, including a partially sent transfer:
+        // the receiver drops the partial data once it sees the start chunk of the new transfer.
+        const ClipboardID id = transfer.id;
+        transfers_.erase(std::remove_if(transfers_.begin(), transfers_.end(),
+                                        [id](const Transfer& t) { return t.id == id && !t.part; }),
+                         transfers_.end());
 
-    LOG_DEBUG("queued clipboard %d for sending, size=%llu", transfer.id,
-              static_cast<unsigned long long>(transfer.size));
-    transfers_.push_back(std::move(transfer));
+        LOG_DEBUG("queued clipboard %d for sending, size=%llu", transfer.id,
+                  static_cast<unsigned long long>(transfer.size));
+
+        // A part that has been started has to be completed first, or the receiver would drop it.
+        auto waiting = std::find_if(transfers_.begin(), transfers_.end(),
+                                    [](const Transfer& t) { return t.part && !t.started; });
+        transfers_.insert(waiting, std::move(transfer));
+    }
 
     if (was_idle) {
         fallback_interval_ = 0;
@@ -231,8 +270,10 @@ void ClipboardStreamer::pump()
         }
 
         writer_(ClipboardChunk::end(transfer.id, transfer.sequence), encoded);
-        LOG_DEBUG("sent clipboard %d, size=%llu", transfer.id,
-                  static_cast<unsigned long long>(transfer.offset));
+        if (!transfer.part) {
+            LOG_DEBUG("sent clipboard %d, size=%llu", transfer.id,
+                      static_cast<unsigned long long>(transfer.offset));
+        }
         transfers_.pop_front();
     }
 

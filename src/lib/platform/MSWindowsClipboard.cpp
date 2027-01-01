@@ -224,6 +224,16 @@ bool MSWindowsClipboard::getFormatForWin32(UINT win32Format, EFormat& format) co
     return false;
 }
 
+HANDLE MSWindowsClipboard::convertToWin32(EFormat format, const std::string& data) const
+{
+    for (auto* converter : m_converters) {
+        if (converter->getFormat() == format) {
+            return converter->fromIClipboard(data);
+        }
+    }
+    return nullptr;
+}
+
 void MSWindowsClipboard::addDelayed(EFormat format)
 {
     UINT win32Format = getWin32Format(format);

@@ -103,6 +103,9 @@ struct ClipboardOffer {
     std::uint32_t size = 0;
     /// MarshalledClipboard::hash() of the marshalled contents
     std::uint64_t hash = 0;
+    /// whether the files that the contents list can be requested in parts, see
+    /// kClipboardOfferFileParts. Says nothing about the contents, so it does not count for ==.
+    bool file_parts = false;
 
     /// Returns true if \p data are the described contents.
     bool describes(const MarshalledClipboard& data) const

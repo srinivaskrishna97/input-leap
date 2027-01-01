@@ -92,6 +92,9 @@ public:
     //! Tell the server that a shared file it requested is not available
     void provideClipboardFileUnavailable(ClipboardID, std::uint64_t hash, std::uint32_t index);
 
+    //! Tell the server that a part of a shared file that it requested is not available
+    void provideClipboardFilePartUnavailable(const ClipboardFileRequestInfo& request);
+
     //! Ask the server for offered clipboard contents
     void requestClipboardData(ClipboardID, const ClipboardOffer& offer);
 
@@ -166,7 +169,7 @@ private:
     void clipboardOffer();
     void clipboardDataRequest();
     void clipboardData();
-    void clipboardFileRequest();
+    void clipboardFileRequest(bool part);
 
     void sendClipboardTransfer(ClipboardID, const ClipboardTransferPayload& payload);
 

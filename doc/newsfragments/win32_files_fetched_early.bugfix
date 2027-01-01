@@ -1,0 +1,1 @@
+On Windows, large files that were copied on another computer are no longer downloaded before they are pasted. Windows of Explorer look at every file list on the clipboard, which was mistaken for a paste. This needs the same version on both computers.

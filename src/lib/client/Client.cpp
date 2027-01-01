@@ -17,6 +17,7 @@
  */
 
 #include "client/Client.h"
+#include "inputleap/ClipboardFiles.h"
 #include "inputleap/IClipboard.h"
 
 #include "client/ServerProxy.h"
@@ -356,7 +357,7 @@ void Client::clipboardDataRequested(ClipboardID id, const ClipboardOffer& offer)
     for (ClipboardID other = 0; other < kClipboardEnd; ++other) {
         MarshalledClipboardPtr data = m_dataClipboard[other];
         if (data && !serverTakesFiles()) {
-            data = without_clipboard_formats(data, 1u << IClipboard::kFiles);
+            data = without_clipboard_formats(data, kClipboardFileFormats);
         }
         if (data && data->hash() == offer.hash) {
             m_server->provideClipboardData(id, data);
@@ -553,7 +554,7 @@ void Client::sendClipboardContents(ClipboardID id, const MarshalledClipboardPtr&
     // files are only sent to servers that can put them on their clipboard
     MarshalledClipboardPtr data = contents;
     if (!serverTakesFiles()) {
-        data = without_clipboard_formats(contents, 1u << IClipboard::kFiles);
+        data = without_clipboard_formats(contents, kClipboardFileFormats);
     }
 
     if ((m_server->clipboardCapabilities() & kClipboardCapOffers) == 0) {
@@ -565,8 +566,9 @@ void Client::sendClipboardContents(ClipboardID id, const MarshalledClipboardPtr&
     // sent right away, unless they were sent before for the other clipboard.
     bool push = data->size() <= kClipboardEagerSize &&
                 !(m_pushedClipboard && m_pushedClipboardHash == data->hash());
-    m_server->onClipboardOffered(id, ClipboardOffer::describe(*data),
-                                 push ? kClipboardOfferDataFollows : 0);
+    ClipboardOffer offer = ClipboardOffer::describe(*data);
+    offer.file_parts = (offer.formats & (1u << IClipboard::kFiles)) != 0;
+    m_server->onClipboardOffered(id, offer, push ? kClipboardOfferDataFollows : 0);
     if (push) {
         m_server->onClipboardChanged(id, data);
         m_pushedClipboard = true;
@@ -582,7 +584,10 @@ void Client::handle_clipboard_file_requested(const Event& event)
         ClipboardFileChunkInfo chunk;
         chunk.hash = info.hash;
         chunk.index = info.index;
+        chunk.offset = info.offset;
+        chunk.part = info.length != 0;
         chunk.unavailable = true;
+        chunk.lost = true;
         m_screen->clipboardFileChunk(chunk);
         return;
     }
@@ -594,9 +599,14 @@ void Client::clipboardFileRequested(ClipboardID id, const ClipboardFileRequestIn
     fs::path path;
     std::uint64_t size = 0;
     if (!m_screen->getClipboardFile(request.hash, request.index, path, size) ||
-        request.offset > size) {
+        request.offset > size || request.length > size - request.offset) {
         LOG_DEBUG("the server requested shared file %u, which is not available", request.index);
-        m_server->provideClipboardFileUnavailable(id, request.hash, request.index);
+        if (request.length != 0) {
+            m_server->provideClipboardFilePartUnavailable(request);
+        }
+        else {
+            m_server->provideClipboardFileUnavailable(id, request.hash, request.index);
+        }
         return;
     }
     m_server->provideClipboardFile(id, request, path, size);

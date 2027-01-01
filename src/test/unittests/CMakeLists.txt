@@ -69,6 +69,11 @@ add_executable(unittests ${sources})
 target_link_libraries(unittests
     base client server common io net platform server synlib mt arch ipc ${GTEST_LIBRARIES} ${GMOCK_LIBRARIES} ${libs} OpenSSL::SSL OpenSSL::Crypto)
 
+if (BUILD_MSWINDOWS)
+    # some tests start it
+    add_dependencies(unittests input-leap-clipboard)
+endif()
+
 add_test(NAME unittests
          COMMAND unittests
          WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})

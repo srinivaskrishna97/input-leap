@@ -91,6 +91,8 @@ struct ClipboardFileRequestInfo {
     std::uint64_t hash = 0;     //!< of the clipboard contents that list the file
     std::uint32_t index = 0;    //!< of the file in the list
     std::uint64_t offset = 0;   //!< the contents are wanted from here on
+    //! how many bytes are wanted, see kMsgQClipboardFilePart; 0 for everything
+    std::uint32_t length = 0;
 };
 
 //! A piece of the contents of a shared file arriving from another screen
@@ -99,8 +101,13 @@ struct ClipboardFileChunkInfo {
     std::uint32_t index = 0;
     std::uint64_t offset = 0;   //!< of the piece within the file
     std::string data;
-    bool complete = false;      //!< the file's contents are all there after this piece
+    //! belongs to a part of the file that was requested with kMsgQClipboardFilePart
+    bool part = false;
+    //! everything that was requested, the file or a part of it, is there after this piece
+    bool complete = false;
     bool unavailable = false;   //!< the other screen cannot provide the file
+    //! with unavailable: only for now, because the screen that has the file is not connected
+    bool lost = false;
 };
 
 //! The state of clipboard contents arriving from another screen, for showing their progress
@@ -127,4 +134,12 @@ static const std::uint32_t kClipboardEagerSize      = 1024 * 1024;
 
 // kMsgDClipboardOffer flag: the contents follow in kMsgDClipboardData messages
 static const std::uint32_t kClipboardOfferDataFollows = 1u << 0;
+
+// kMsgDClipboardOffer flag: the files that the contents list can be requested in parts with
+// kMsgQClipboardFilePart, so that they can be fetched while they are being pasted
+static const std::uint32_t kClipboardOfferFileParts = 1u << 1;
+
+// parts of shared files are never larger than this, as the server keeps them in memory when it
+// passes them on from one client to another
+static const std::uint32_t kClipboardFilePartMaxSize = 32 * 1024 * 1024;
 //@}

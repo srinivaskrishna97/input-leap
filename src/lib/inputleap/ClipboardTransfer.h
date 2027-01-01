@@ -17,6 +17,7 @@
 #pragma once
 
 #include "inputleap/ClipboardData.h"
+#include "inputleap/clipboard_types.h"
 
 #include <cstdint>
 #include <functional>
@@ -46,6 +47,9 @@ its header is "2 <encoding> <encoded size> <size> <hash> <index> <offset>", wher
 is that of the contents listing the files, index is the file's index in the list, offset is
 where the piece starts within the file, and size is the length of the piece. Such pieces are
 never compressed.
+
+The answer to a request for a part of a shared file (see kMsgQClipboardFilePart) has the same
+header with version 3. Offset and size are those of the request, also if the part is not available.
 */
 struct ClipboardTransferHeader {
     enum class Kind {
@@ -60,6 +64,8 @@ struct ClipboardTransferHeader {
     std::uint64_t hash = 0;
     std::uint32_t file_index = 0;
     std::uint64_t file_offset = 0;
+    /// Whether the piece of a file answers a request for a part of it.
+    bool file_part = false;
 
     std::string format() const;
     static bool parse(const std::string& text, ClipboardTransferHeader& header);
@@ -72,6 +78,10 @@ ClipboardTransferHeader make_clipboard_file_header(std::uint64_t hash, std::uint
 /// The header of a transfer that tells the receiver that a shared file is not available.
 ClipboardTransferHeader make_unavailable_clipboard_file_header(std::uint64_t hash,
                                                                std::uint32_t index);
+
+/// The header of the answer to a request for a part of a shared file.
+ClipboardTransferHeader make_clipboard_file_part_header(const ClipboardFileRequestInfo& request,
+                                                        bool available);
 
 /// Clipboard contents prepared for a kMsgDClipboardData transfer.
 struct ClipboardTransferPayload {

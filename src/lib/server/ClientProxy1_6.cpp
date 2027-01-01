@@ -17,6 +17,7 @@
  */
 
 #include "server/ClientProxy1_6.h"
+#include "inputleap/ClipboardFiles.h"
 #include "inputleap/IClipboard.h"
 #include "ClientConnectionByStream.h"
 
@@ -81,6 +82,7 @@ ClientProxy1_6::ClientProxy1_6(const std::string& name,
             info.hash = header.hash;
             info.index = header.file_index;
             info.offset = offset;
+            info.part = header.file_part;
             info.data = chunk;
             m_events->add_event(EventType::CLIPBOARD_FILE_CHUNK, get_event_target(),
                                 create_event_data<ClipboardFileChunkInfo>(info));
@@ -290,7 +292,10 @@ bool ClientProxy1_6::parseMessage(const std::uint8_t* code)
         return recvMonitors();
     }
     else if (memcmp(code, kMsgQClipboardFile, 4) == 0) {
-        return recvClipboardFileRequest();
+        return recvClipboardFileRequest(false);
+    }
+    else if (memcmp(code, kMsgQClipboardFilePart, 4) == 0) {
+        return recvClipboardFileRequest(true);
     }
     return false;
 }
@@ -369,7 +374,7 @@ void ClientProxy1_6::setClipboardData(ClipboardID id, const MarshalledClipboardP
 
     // files are only sent to clients that can put them on their clipboard
     if (!supportsClipboardFiles()) {
-        contents = without_clipboard_formats(contents, 1u << IClipboard::kFiles);
+        contents = without_clipboard_formats(contents, kClipboardFileFormats);
     }
 
     if (supportsClipboardOffers()) {
@@ -458,6 +463,9 @@ void ClientProxy1_6::sendClipboardOffer(ClipboardID id, const ClipboardOffer& of
     m_clipboardStreamer->cancel(id);
     m_clipboardHasOffer[id] = true;
     m_clipboardOffered[id] = offer;
+    if (offer.file_parts) {
+        flags |= kClipboardOfferFileParts;
+    }
     LOG_DEBUG("offering clipboard %d to \"%s\", size=%u", id, getName().c_str(), offer.size);
     get_conn().send_clipboard_offer(id, flags, offer);
 }
@@ -677,6 +685,7 @@ bool ClientProxy1_6::recvClipboardOffer()
     info.offer.formats = formats;
     info.offer.size = size;
     info.offer.hash = (static_cast<std::uint64_t>(hashHigh) << 32) | hashLow;
+    info.offer.file_parts = (flags & kClipboardOfferFileParts) != 0;
     LOG_DEBUG("received client \"%s\" clipboard %d offer seqnum=%d size=%u",
               getName().c_str(), id, seq, size);
 
@@ -740,15 +749,22 @@ bool ClientProxy1_6::supportsClipboardFiles() const
     return (m_clipboardCaps & needed) == needed;
 }
 
-bool ClientProxy1_6::recvClipboardFileRequest()
+bool ClientProxy1_6::recvClipboardFileRequest(bool part)
 {
     if (!supportsClipboardFiles()) {
         return false;
     }
     ClipboardID id;
-    std::uint32_t hashHigh, hashLow, index, offsetHigh, offsetLow;
-    if (!ProtocolUtil::readf(getStream(), kMsgQClipboardFile + 4, &id, &hashHigh, &hashLow,
-                             &index, &offsetHigh, &offsetLow)) {
+    std::uint32_t hashHigh, hashLow, index, offsetHigh, offsetLow, length = 0;
+    if (part) {
+        if (!ProtocolUtil::readf(getStream(), kMsgQClipboardFilePart + 4, &id, &hashHigh,
+                                 &hashLow, &index, &offsetHigh, &offsetLow, &length) ||
+            length == 0) {
+            return false;
+        }
+    }
+    else if (!ProtocolUtil::readf(getStream(), kMsgQClipboardFile + 4, &id, &hashHigh, &hashLow,
+                                  &index, &offsetHigh, &offsetLow)) {
         return false;
     }
     if (id >= kClipboardEnd) {
@@ -759,8 +775,11 @@ bool ClientProxy1_6::recvClipboardFileRequest()
     request.hash = (static_cast<std::uint64_t>(hashHigh) << 32) | hashLow;
     request.index = index;
     request.offset = (static_cast<std::uint64_t>(offsetHigh) << 32) | offsetLow;
-    LOG_DEBUG("client \"%s\" requested shared file %u from offset %llu", getName().c_str(),
-              index, static_cast<unsigned long long>(request.offset));
+    request.length = length;
+    if (request.offset == 0) {
+        // the parts that follow would only fill the log
+        LOG_DEBUG("client \"%s\" requested shared file %u", getName().c_str(), index);
+    }
     m_events->add_event(EventType::CLIPBOARD_FILE_REQUESTED, get_event_target(),
                         create_event_data<ClipboardFileRequestInfo>(request));
     return true;
@@ -777,12 +796,35 @@ void ClientProxy1_6::requestClipboardFile(const ClipboardFileRequestInfo& reques
 void ClientProxy1_6::provideClipboardFile(ClipboardID id, const ClipboardFileRequestInfo& request,
                                           const fs::path& path, std::uint64_t size)
 {
+    if (request.length != 0) {
+        m_clipboardStreamer->send_file_part(
+            id, make_clipboard_file_part_header(request, true).format(), path, request.offset,
+            request.length);
+        return;
+    }
     std::uint64_t remaining = size - request.offset;
     auto header = make_clipboard_file_header(request.hash, request.index, request.offset,
                                              remaining);
     LOG_DEBUG("sending shared file %u to \"%s\", %llu bytes", request.index,
               getName().c_str(), static_cast<unsigned long long>(remaining));
     m_clipboardStreamer->send_file(id, 0, header.format(), path, request.offset, remaining);
+}
+
+void ClientProxy1_6::provideClipboardFilePart(const ClipboardFileRequestInfo& request,
+                                              std::string data)
+{
+    m_clipboardStreamer->send_part(request.id,
+                                   make_clipboard_file_part_header(request, true).format(),
+                                   std::make_shared<const std::string>(std::move(data)));
+}
+
+void ClientProxy1_6::provideClipboardFilePartUnavailable(const ClipboardFileRequestInfo& request,
+                                                         bool)
+{
+    LOG_DEBUG("a part of shared file %u requested by \"%s\" is not available", request.index,
+              getName().c_str());
+    m_clipboardStreamer->send_part(
+        request.id, make_clipboard_file_part_header(request, false).format(), nullptr);
 }
 
 void ClientProxy1_6::provideClipboardFileUnavailable(ClipboardID id, std::uint64_t hash,
@@ -851,6 +893,7 @@ bool ClientProxy1_6::recvClipboardData()
         info.hash = m_clipboardReceiver.header().hash;
         info.index = m_clipboardReceiver.header().file_index;
         info.offset = m_clipboardReceiver.header().file_offset + m_clipboardReceiver.received();
+        info.part = m_clipboardReceiver.header().file_part;
         info.complete = status == ClipboardTransferReceiver::Status::Complete;
         info.unavailable = !info.complete;
         m_events->add_event(EventType::CLIPBOARD_FILE_CHUNK, get_event_target(),
