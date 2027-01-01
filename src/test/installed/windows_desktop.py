@@ -439,7 +439,8 @@ class Window:
                                   "InvokePattern]::Pattern).Invoke()")
 
     def place_of(self, name):
-        """Where a file or folder is in a window of Explorer."""
+        """Where a file or folder is in a window of Explorer, which may not show what kind of file
+        it is."""
         said = powershell(
             "Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes\n"
             "$window = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]%d)\n"
@@ -447,10 +448,11 @@ class Window:
             "[System.Windows.Automation.AutomationElement]::ControlTypeProperty, "
             "[System.Windows.Automation.ControlType]::ListItem)\n"
             "$item = $window.FindAll([System.Windows.Automation.TreeScope]::Descendants, $kind) | "
-            "Where-Object { $_.Current.Name -eq '%s' } | Select-Object -First 1\n"
+            "Where-Object { @('%s', '%s') -contains $_.Current.Name } | Select-Object -First 1\n"
             "if ($item) { $place = $item.Current.BoundingRectangle; "
             "'{0} {1}' -f [int]($place.X + [Math]::Min(50, $place.Width / 2)), "
-            "[int]($place.Y + $place.Height / 2) }\n" % (self.handle, name))
+            "[int]($place.Y + $place.Height / 2) }\n" % (
+                self.handle, name, os.path.splitext(name)[0]))
         numbers = said.split()
         if len(numbers) != 2 or not all(number.isdigit() for number in numbers):
             raise RuntimeError("'%s' is not in %s: %s" % (name, self.describe(), said))
