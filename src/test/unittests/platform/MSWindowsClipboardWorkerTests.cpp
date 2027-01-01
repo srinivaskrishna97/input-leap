@@ -21,6 +21,7 @@
 #include "inputleap/Clipboard.h"
 #include "inputleap/ClipboardFiles.h"
 #include "io/filesystem.h"
+#include "platform/MSWindowsLocalPeer.h"
 
 #include <gtest/gtest.h>
 
@@ -960,6 +961,43 @@ TEST_F(MSWindowsClipboardHelperTests, files_of_an_older_version_take_the_old_way
     auto files = paste_.get().files;
     ASSERT_EQ(files.size(), 1u);
     EXPECT_EQ(contents_of(files[0]), "abcdef");
+}
+
+TEST(MSWindowsClipboardHelperProgramTests, ends_without_the_core)
+{
+    // in place of the window of a core, which then disappears because the core is killed
+    HWND core = CreateWindowExW(0, L"Static", L"core", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr,
+                                nullptr, nullptr);
+    ASSERT_NE(core, nullptr);
+    const std::string window = std::to_string(reinterpret_cast<std::uintptr_t>(core));
+    HANDLE helper = MSWindowsClipboardHelperTests::start_program(
+        "\"" + MSWindowsLocalPeer::program_directory() + "\\input-leap-clipboard.exe\" " +
+        std::to_string(GetCurrentProcessId()) + " " + window + " " + window);
+    ASSERT_NE(helper, nullptr);
+
+    // the helper sends messages to the window
+    auto wait_until = [](const std::function<bool()>& condition, std::chrono::milliseconds time) {
+        const auto limit = std::chrono::steady_clock::now() + time;
+        bool result = condition();
+        while (!result && std::chrono::steady_clock::now() < limit) {
+            MSG msg;
+            while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                DispatchMessageW(&msg);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            result = condition();
+        }
+        return result;
+    };
+    auto has_ended = [helper]() { return WaitForSingleObject(helper, 0) == WAIT_OBJECT_0; };
+    EXPECT_TRUE(wait_until(&MSWindowsClipboardHelperTests::helper_has_window,
+                           std::chrono::seconds(15)));
+    EXPECT_FALSE(wait_until(has_ended, std::chrono::milliseconds(2500)));
+
+    DestroyWindow(core);
+    EXPECT_TRUE(wait_until(has_ended, std::chrono::seconds(5)));
+    TerminateProcess(helper, 0);
+    CloseHandle(helper);
 }
 
 TEST_F(MSWindowsClipboardHelperTests, files_disappear_with_the_program)

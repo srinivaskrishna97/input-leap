@@ -30,7 +30,7 @@
  * core. Files that are small together are fetched as soon as they are on the clipboard, so that
  * they can be pasted without a delay.
  *
- * It exits when the core does.
+ * It ends when the core does.
  */
 
 #include "inputleap/Clipboard.h"
@@ -90,6 +90,11 @@ const int kMaxPlaceRetries = 40;
 
 // how long to wait for the core to take a request for a part of a file
 const UINT kFileRequestTimeoutMs = 5000;
+
+// how often to look whether the core is still there, and how long this program may take to end once
+// it is not, as another program may keep it busy
+const DWORD kCoreCheckIntervalMs = 1000;
+const DWORD kEndLimitMs = 3000;
 
 HWND g_window = nullptr;
 HWND g_core = nullptr;
@@ -542,12 +547,8 @@ bool take_file_chunk(const COPYDATASTRUCT* data)
     return true;
 }
 
-bool take_connected(const COPYDATASTRUCT* data)
+void set_connected(bool connected)
 {
-    if (data->lpData == nullptr || data->cbData != 1) {
-        return false;
-    }
-    const bool connected = *static_cast<const char*>(data->lpData) != 0;
     std::vector<std::shared_ptr<ClipboardFileReader>> readers;
     {
         std::lock_guard<std::mutex> lock(g_files_mutex);
@@ -557,6 +558,14 @@ bool take_connected(const COPYDATASTRUCT* data)
     for (const auto& reader : readers) {
         reader->set_connected(connected);
     }
+}
+
+bool take_connected(const COPYDATASTRUCT* data)
+{
+    if (data->lpData == nullptr || data->cbData != 1) {
+        return false;
+    }
+    set_connected(*static_cast<const char*>(data->lpData) != 0);
     return true;
 }
 
@@ -620,17 +629,21 @@ bool start_file_thread(HINSTANCE instance)
     return g_file_window != nullptr;
 }
 
-// exits when the core exits, so that no helper is left behind
-void watch_core(DWORD pid)
+// Ends this program if the core is gone without having ended it, e.g. because it was killed.
+void watch_core(DWORD core_pid)
 {
-    HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, pid);
-    if (process == nullptr) {
-        LOG_WARN("cannot watch the core process %lu", static_cast<unsigned long>(pid));
-        return;
+    // Windows does not let a program of the user wait for the end of one that the service has
+    // started, but it tells whether a window is still there and whose it is
+    DWORD owner = 0;
+    while (GetWindowThreadProcessId(g_core, &owner) != 0 && owner == core_pid) {
+        Sleep(kCoreCheckIntervalMs);
     }
-    WaitForSingleObject(process, INFINITE);
-    CloseHandle(process);
+
+    // what is being pasted does not arrive anymore
+    set_connected(false);
     PostMessageW(g_window, WM_CLOSE, 0, 0);
+    Sleep(kEndLimitMs);
+    TerminateProcess(GetCurrentProcess(), 0);
 }
 
 } // namespace
