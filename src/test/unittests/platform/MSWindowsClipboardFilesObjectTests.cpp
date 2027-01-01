@@ -224,13 +224,17 @@ FORMATETC format_etc(UINT format, DWORD medium, LONG index = -1)
     return result;
 }
 
-void pump_messages()
+// Returns false once the thread is to end.
+bool pump_messages()
 {
+    bool go_on = true;
     MSG msg;
     while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+        go_on = go_on && msg.message != WM_QUIT;
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
+    return go_on;
 }
 
 // Invokes the "Paste" command that the shell has for a folder, like Explorer does.
@@ -268,34 +272,84 @@ HRESULT invoke_paste(const fs::path& folder)
     return result;
 }
 
-// The titles and texts of the windows that this process shows.
-BOOL CALLBACK collect_texts(HWND window, LPARAM param)
-{
-    DWORD pid = 0;
-    GetWindowThreadProcessId(window, &pid);
-    if (pid == GetCurrentProcessId() && IsWindowVisible(window)) {
-        wchar_t text[300] = {};
-        DWORD_PTR length = 0;
-        SendMessageTimeoutW(window, WM_GETTEXT, 300, reinterpret_cast<LPARAM>(text),
-                            SMTO_ABORTIFHUNG, 200, &length);
-        auto& texts = *reinterpret_cast<std::set<std::string>*>(param);
-        if (text[0] != L'\0') {
-            texts.insert(fs::path(text).u8string());
-        }
-        if (GetParent(window) == nullptr) {
-            EnumChildWindows(window, &collect_texts, param);
-        }
-    }
-    return TRUE;
-}
+// where the program that pastes gets its folder from
+const wchar_t kPasteFolderVariable[] = L"INPUTLEAP_TEST_PASTE_FOLDER";
 
-// What an application that pastes into a folder needs. Shared with threads that a failed test
-// leaves behind.
-struct FolderPaste {
-    std::promise<HRESULT> started;
-    std::atomic<bool> done{false};
-    std::mutex mutex;
-    std::set<std::string> texts;
+/* A program that pastes into a folder, like Explorer. Windows does not paste if the program that
+   offers the files does it: it starts, but does not fetch anything. */
+class PastingProgram {
+public:
+    explicit PastingProgram(const fs::path& folder)
+    {
+        // this program again, with MSWindowsPastingProgram from below
+        std::vector<wchar_t> path(32768);
+        GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
+        std::wstring command = L"\"" + std::wstring(path.data()) +
+                               L"\" --gtest_also_run_disabled_tests"
+                               L" --gtest_filter=MSWindowsPastingProgram.*";
+        SetEnvironmentVariableW(kPasteFolderVariable, folder.c_str());
+        STARTUPINFOW startup = {};
+        startup.cb = sizeof(startup);
+        if (!CreateProcessW(nullptr, &command[0], nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+                            nullptr, nullptr, &startup, &process_)) {
+            ADD_FAILURE() << "cannot start the program that pastes, error " << GetLastError();
+        }
+        SetEnvironmentVariableW(kPasteFolderVariable, nullptr);
+    }
+
+    ~PastingProgram()
+    {
+        if (process_.hProcess == nullptr) {
+            return;
+        }
+        PostThreadMessageW(process_.dwThreadId, WM_QUIT, 0, 0);
+        if (WaitForSingleObject(process_.hProcess, 5000) != WAIT_OBJECT_0) {
+            TerminateProcess(process_.hProcess, 1);
+        }
+        CloseHandle(process_.hThread);
+        CloseHandle(process_.hProcess);
+    }
+
+    bool is_running() const
+    {
+        return process_.hProcess != nullptr &&
+               WaitForSingleObject(process_.hProcess, 0) == WAIT_TIMEOUT;
+    }
+
+    /// Adds the titles and texts of the windows that it shows.
+    void collect_texts(std::set<std::string>& texts) const
+    {
+        Collector collector = {process_.dwProcessId, &texts};
+        EnumWindows(&add_text, reinterpret_cast<LPARAM>(&collector));
+    }
+
+private:
+    struct Collector {
+        DWORD pid;
+        std::set<std::string>* texts;
+    };
+
+    static BOOL CALLBACK add_text(HWND window, LPARAM param)
+    {
+        const auto& collector = *reinterpret_cast<const Collector*>(param);
+        DWORD pid = 0;
+        GetWindowThreadProcessId(window, &pid);
+        if (pid == collector.pid && IsWindowVisible(window)) {
+            wchar_t text[300] = {};
+            DWORD_PTR length = 0;
+            SendMessageTimeoutW(window, WM_GETTEXT, 300, reinterpret_cast<LPARAM>(text),
+                                SMTO_ABORTIFHUNG, 200, &length);
+            if (text[0] != L'\0') {
+                collector.texts->insert(fs::path(text).u8string());
+            }
+            if (GetAncestor(window, GA_ROOT) == window) {
+                EnumChildWindows(window, &add_text, param);
+            }
+        }
+        return TRUE;
+    }
+
+    PROCESS_INFORMATION process_ = {};
 };
 
 } // namespace
@@ -468,37 +522,21 @@ public:
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
         EXPECT_EQ(screen_->requests(), 0u);
 
-        // Explorer: another one that pastes. it may be stuck in a message box if that fails.
-        auto paste = std::make_shared<FolderPaste>();
-        auto started = paste->started.get_future();
-        const fs::path folder = folder_;
-        std::thread([paste, folder]() {
-            OleInitialize(nullptr);
-            paste->started.set_value(invoke_paste(folder));
-            while (!paste->done) {
-                pump_messages();
-                std::this_thread::sleep_for(std::chrono::milliseconds(5));
-            }
-            OleUninitialize();
-        }).detach();
-
-        const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
+        // Explorer
         bool arrived = false;
-        while (!arrived && std::chrono::steady_clock::now() < limit) {
-            EnumWindows(&collect_texts, reinterpret_cast<LPARAM>(&texts));
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
-            // the files are left alone while the shell writes them
-            BOOL busy = FALSE;
-            object_->InOperation(&busy);
-            arrived = !busy && arrived_in(folder);
+        {
+            PastingProgram program(folder_);
+            const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
+            while (!arrived && program.is_running() && std::chrono::steady_clock::now() < limit) {
+                program.collect_texts(texts);
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                // the files are left alone while the shell writes them
+                BOOL busy = FALSE;
+                object_->InOperation(&busy);
+                arrived = !busy && arrived_in(folder_);
+            }
+            EXPECT_TRUE(program.is_running()) << "the program that pastes has ended";
         }
-        if (started.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
-            EXPECT_EQ(started.get(), S_OK);
-        }
-        else {
-            ADD_FAILURE() << "the paste command did not come back";
-        }
-        paste->done = true;
         *end = true;
         owner.join();
         return arrived;
@@ -763,6 +801,22 @@ TEST_F(MSWindowsClipboardFilesObjectTests, is_only_made_for_files_that_can_be_of
     clipboard.add(IClipboard::kFiles, builder.finish());
     clipboard.close();
     EXPECT_FALSE(create(marshall_clipboard(clipboard)->data()));
+}
+
+// not a test, but what the PastingProgram does
+TEST(MSWindowsPastingProgram, DISABLED_pastes_into_a_folder)
+{
+    std::vector<wchar_t> folder(32768);
+    ASSERT_NE(GetEnvironmentVariableW(kPasteFolderVariable, folder.data(),
+                                      static_cast<DWORD>(folder.size())), 0u);
+    ASSERT_TRUE(SUCCEEDED(OleInitialize(nullptr)));
+    ASSERT_EQ(invoke_paste(fs::path(folder.data())), S_OK);
+    // the shell goes on in the background
+    const auto limit = std::chrono::steady_clock::now() + std::chrono::minutes(1);
+    while (pump_messages() && std::chrono::steady_clock::now() < limit) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    OleUninitialize();
 }
 
 TEST_F(MSWindowsClipboardFilesObjectTests, explorer_pastes_the_files)
