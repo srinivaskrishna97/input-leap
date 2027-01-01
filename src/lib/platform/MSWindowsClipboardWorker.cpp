@@ -384,7 +384,7 @@ bool MSWindowsClipboardWorker::on_copy_data(const COPYDATASTRUCT* data)
     LOG_DEBUG("received %zu file paths from the GUI for clipboard sequence %lu", paths.size(),
               static_cast<unsigned long>(sequence));
 
-    if (MSWindowsClipboard::is_owned_by_us()) {
+    if (clipboard_is_ours()) {
         // the files came from another screen
         return true;
     }
@@ -415,6 +415,22 @@ void MSWindowsClipboardWorker::enqueue(Command command)
         commands_.push_back(std::move(command));
     }
     post(kClipboardWorkerMsgCommands);
+}
+
+bool MSWindowsClipboardWorker::clipboard_is_ours() const
+{
+    if (MSWindowsClipboard::is_owned_by_us()) {
+        return true;
+    }
+    // New contents get their marker a moment after the clipboard has been emptied for them. Somebody
+    // who looks in between, e.g. because of the change before, must not take them for something that
+    // the user has copied. Windows knows from the beginning who is putting them there.
+    HWND owner = GetClipboardOwner();
+    if (owner == nullptr || owner == window_) {
+        return owner != nullptr;
+    }
+    DWORD pid = 0;
+    return GetWindowThreadProcessId(owner, &pid) != 0 && pid == helper_pid_;
 }
 
 void MSWindowsClipboardWorker::request_capture()
@@ -454,7 +470,7 @@ void MSWindowsClipboardWorker::poll()
             return;
         }
     }
-    if (MSWindowsClipboard::is_owned_by_us()) {
+    if (clipboard_is_ours()) {
         return;
     }
     UINT ownership = MSWindowsClipboard::getOwnershipFormat();
@@ -1509,7 +1525,7 @@ void MSWindowsClipboardWorker::start_helper()
     }
     helper_pid_ = GetProcessId(helper_process_);
     LOG_INFO("started the clipboard helper as the user, pid=%lu",
-             static_cast<unsigned long>(helper_pid_));
+             static_cast<unsigned long>(helper_pid_.load()));
     SetTimer(window_, kClipboardWorkerHelperWatchTimer, kClipboardHelperWatchMs, nullptr);
 }
 
@@ -1586,7 +1602,8 @@ void MSWindowsClipboardWorker::on_helper_hello(const COPYDATASTRUCT* data)
     }
     if (helper_pid_ != 0 && pid != helper_pid_) {
         LOG_WARN("ignoring a hello from process %lu, the clipboard helper is process %lu",
-                 static_cast<unsigned long>(pid), static_cast<unsigned long>(helper_pid_));
+                 static_cast<unsigned long>(pid),
+                 static_cast<unsigned long>(helper_pid_.load()));
         return;
     }
     helper_window_ = reinterpret_cast<HWND>(static_cast<std::uintptr_t>(window));
@@ -1720,7 +1737,7 @@ void MSWindowsClipboardWorker::capture_now()
             // an answer is on its way
             return;
         }
-        if (MSWindowsClipboard::is_owned_by_us()) {
+        if (clipboard_is_ours()) {
             std::lock_guard<std::mutex> lock(mutex_);
             capture_pending_ = false;
             return;
@@ -1749,7 +1766,7 @@ void MSWindowsClipboardWorker::capture_locally()
     DWORD sequence = GetClipboardSequenceNumber();
 
     // contents put on the clipboard by InputLeap came from another screen
-    if (MSWindowsClipboard::is_owned_by_us()) {
+    if (clipboard_is_ours()) {
         std::lock_guard<std::mutex> lock(mutex_);
         capture_pending_ = false;
         return;

@@ -27,6 +27,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <Windows.h>
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
@@ -110,6 +111,10 @@ public:
 
     /// Returns false if the worker thread could not be started.
     bool is_running() const { return window_ != nullptr; }
+
+    /*! Whether InputLeap has put the contents on the clipboard, or is doing that right now. Can be
+        called from any thread. */
+    bool clipboard_is_ours() const;
 
     /*! Requests a capture of the clipboard. Called whenever the clipboard changes. The capture
         is delayed slightly so that several changes in quick succession are captured once.
@@ -345,7 +350,7 @@ private:
 
     // the helper that captures the clipboard as the user, if one is used
     HANDLE helper_process_ = nullptr;
-    DWORD helper_pid_ = 0;
+    std::atomic<DWORD> helper_pid_{0};      // also read on other threads
     HWND helper_window_ = nullptr;
     HWND helper_file_window_ = nullptr;
     int helper_starts_ = 0;

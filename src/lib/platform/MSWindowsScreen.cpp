@@ -1669,7 +1669,7 @@ MSWindowsScreen::onClipboardChange()
 
     // now notify client that somebody changed the clipboard (unless
     // we're the owner).
-    if (!MSWindowsClipboard::is_owned_by_us()) {
+    if (!m_clipboardWorker->clipboard_is_ours()) {
         // capture the new contents in the background so that they are ready when they need
         // to be sent to another screen
         m_clipboardWorker->request_capture();

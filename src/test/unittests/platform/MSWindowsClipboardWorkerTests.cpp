@@ -21,6 +21,7 @@
 #include "inputleap/Clipboard.h"
 #include "inputleap/ClipboardFiles.h"
 #include "io/filesystem.h"
+#include "platform/MSWindowsClipboard.h"
 #include "platform/MSWindowsLocalPeer.h"
 
 #include <gtest/gtest.h>
@@ -273,6 +274,44 @@ public:
     std::unique_ptr<MSWindowsClipboardWorker> worker_;
     std::future<ClipboardWorkerPaste> paste_;
 };
+
+TEST_F(MSWindowsClipboardWorkerTests, its_own_changes_are_not_taken_for_those_of_others)
+{
+    auto wait_until = [](const std::function<bool()>& condition) {
+        for (int i = 0; i < 1000 && !condition(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        return condition();
+    };
+    EXPECT_FALSE(worker_->clipboard_is_ours());
+    worker_->clear();
+    ASSERT_TRUE(wait_until([this]() { return worker_->clipboard_is_ours(); }));
+
+    // somebody looks all the time, so also in the middle of a change
+    std::atomic<bool> stop{false};
+    int unmarked = 0;
+    int mistakes = 0;
+    std::thread observer([&]() {
+        while (!stop) {
+            unmarked += MSWindowsClipboard::is_owned_by_us() ? 0 : 1;
+            mistakes += worker_->clipboard_is_ours() ? 0 : 1;
+        }
+    });
+    for (int i = 0; i < 300; ++i) {
+        worker_->clear();
+        worker_->apply(contents(IClipboard::kText, std::to_string(i)));
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_TRUE(wait_until([]() { return paste_now(CF_UNICODETEXT).text == L"299"; }));
+    stop = true;
+    observer.join();
+    EXPECT_GT(unmarked, 0);
+    EXPECT_EQ(mistakes, 0);
+
+    // but those of others are noticed
+    empty_clipboard();
+    EXPECT_FALSE(worker_->clipboard_is_ours());
+}
 
 TEST_F(MSWindowsClipboardWorkerTests, paste_gets_the_data_while_the_same_contents_are_offered_again)
 {
