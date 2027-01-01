@@ -11,6 +11,23 @@ env:
   B_BUILD_TYPE: Release
 
 jobs:
+  # temporary: what the desktop of the build machine lets a test do
+  win-probe:
+    name: Windows desktop probe
+    runs-on: windows-2022
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v4
+      - name: Look around
+        run: python src/test/installed/probe.py desktop mouse
+      - name: Use Explorer
+        timeout-minutes: 5
+        run: python src/test/installed/probe.py explorer
+      - name: Leave the console
+        timeout-minutes: 5
+        run: python src/test/installed/probe.py disconnected
+
   win-release:
     name: Windows Qt6 release installer
     runs-on: windows-2022
