@@ -10,7 +10,7 @@ from ctypes import wintypes
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
 
 CF_UNICODETEXT = 13
 CF_HDROP = 15
@@ -19,6 +19,8 @@ HWND_MESSAGE = -3
 SMTO_ABORTIFHUNG = 0x0002
 WM_GETTEXT = 0x000D
 WM_CLOSE = 0x0010
+SW_MINIMIZE = 6
+GA_ROOT = 2
 
 MOUSEEVENTF_MOVE = 0x0001
 MOUSEEVENTF_LEFTDOWN = 0x0002
@@ -29,6 +31,15 @@ KEYEVENTF_KEYUP = 0x0002
 KEYS = {
     "a": 0x41, "c": 0x43, "v": 0x56, "ctrl": 0x11, "alt": 0x12, "enter": 0x0D, "esc": 0x1B,
 }
+
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+TOKEN_ASSIGN_PRIMARY = 0x0001
+TOKEN_DUPLICATE = 0x0002
+TOKEN_QUERY = 0x0008
+TOKEN_ADJUST_DEFAULT = 0x0080
+TOKEN_ADJUST_SESSIONID = 0x0100
+SECURITY_IMPERSONATION = 2
+TOKEN_PRIMARY = 1
 
 
 class MouseInput(ctypes.Structure):
@@ -48,6 +59,23 @@ class InputUnion(ctypes.Union):
 
 class Input(ctypes.Structure):
     _fields_ = [("type", wintypes.DWORD), ("u", InputUnion)]
+
+
+class StartupInfo(ctypes.Structure):
+    _fields_ = [("cb", wintypes.DWORD), ("lpReserved", wintypes.LPWSTR),
+                ("lpDesktop", wintypes.LPWSTR), ("lpTitle", wintypes.LPWSTR),
+                ("dwX", wintypes.DWORD), ("dwY", wintypes.DWORD), ("dwXSize", wintypes.DWORD),
+                ("dwYSize", wintypes.DWORD), ("dwXCountChars", wintypes.DWORD),
+                ("dwYCountChars", wintypes.DWORD), ("dwFillAttribute", wintypes.DWORD),
+                ("dwFlags", wintypes.DWORD), ("wShowWindow", wintypes.WORD),
+                ("cbReserved2", wintypes.WORD), ("lpReserved2", wintypes.LPVOID),
+                ("hStdInput", wintypes.HANDLE), ("hStdOutput", wintypes.HANDLE),
+                ("hStdError", wintypes.HANDLE)]
+
+
+class ProcessInformation(ctypes.Structure):
+    _fields_ = [("hProcess", wintypes.HANDLE), ("hThread", wintypes.HANDLE),
+                ("dwProcessId", wintypes.DWORD), ("dwThreadId", wintypes.DWORD)]
 
 
 WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
@@ -70,6 +98,10 @@ _declare(user32, "IsHungAppWindow", wintypes.BOOL, wintypes.HWND)
 _declare(user32, "GetClassNameW", ctypes.c_int, wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
 _declare(user32, "GetWindowRect", wintypes.BOOL, wintypes.HWND, ctypes.POINTER(wintypes.RECT))
 _declare(user32, "GetForegroundWindow", wintypes.HWND)
+_declare(user32, "GetShellWindow", wintypes.HWND)
+_declare(user32, "WindowFromPoint", wintypes.HWND, wintypes.POINT)
+_declare(user32, "GetAncestor", wintypes.HWND, wintypes.HWND, wintypes.UINT)
+_declare(user32, "ShowWindowAsync", wintypes.BOOL, wintypes.HWND, ctypes.c_int)
 _declare(user32, "GetWindowThreadProcessId", wintypes.DWORD, wintypes.HWND,
          ctypes.POINTER(wintypes.DWORD))
 _declare(user32, "PostMessageW", wintypes.BOOL, wintypes.HWND, wintypes.UINT, wintypes.WPARAM,
@@ -89,6 +121,9 @@ _declare(user32, "GetClipboardData", wintypes.HANDLE, wintypes.UINT)
 _declare(user32, "SetClipboardData", wintypes.HANDLE, wintypes.UINT, wintypes.HANDLE)
 _declare(user32, "GetClipboardFormatNameW", ctypes.c_int, wintypes.UINT, wintypes.LPWSTR,
          ctypes.c_int)
+_declare(user32, "RegisterClipboardFormatW", wintypes.UINT, wintypes.LPCWSTR)
+_declare(user32, "IsClipboardFormatAvailable", wintypes.BOOL, wintypes.UINT)
+_declare(user32, "GetClipboardSequenceNumber", wintypes.DWORD)
 _declare(user32, "GetProcessWindowStation", wintypes.HANDLE)
 _declare(user32, "GetThreadDesktop", wintypes.HANDLE, wintypes.DWORD)
 _declare(user32, "OpenInputDesktop", wintypes.HANDLE, wintypes.DWORD, wintypes.BOOL,
@@ -104,6 +139,15 @@ _declare(kernel32, "WTSGetActiveConsoleSessionId", wintypes.DWORD)
 _declare(kernel32, "GlobalAlloc", wintypes.HGLOBAL, wintypes.UINT, ctypes.c_size_t)
 _declare(kernel32, "GlobalLock", wintypes.LPVOID, wintypes.HGLOBAL)
 _declare(kernel32, "GlobalUnlock", wintypes.BOOL, wintypes.HGLOBAL)
+_declare(kernel32, "OpenProcess", wintypes.HANDLE, wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+_declare(kernel32, "CloseHandle", wintypes.BOOL, wintypes.HANDLE)
+_declare(advapi32, "OpenProcessToken", wintypes.BOOL, wintypes.HANDLE, wintypes.DWORD,
+         ctypes.POINTER(wintypes.HANDLE))
+_declare(advapi32, "DuplicateTokenEx", wintypes.BOOL, wintypes.HANDLE, wintypes.DWORD,
+         wintypes.LPVOID, ctypes.c_int, ctypes.c_int, ctypes.POINTER(wintypes.HANDLE))
+_declare(advapi32, "CreateProcessWithTokenW", wintypes.BOOL, wintypes.HANDLE, wintypes.DWORD,
+         wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD, wintypes.LPVOID, wintypes.LPCWSTR,
+         ctypes.POINTER(StartupInfo), ctypes.POINTER(ProcessInformation))
 
 
 def powershell(script, timeout=60):
@@ -114,6 +158,39 @@ def powershell(script, timeout=60):
         input=script + "\n", stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout,
         universal_newlines=True, errors="replace")
     return result.stdout.strip()
+
+
+def run_as_user(command_line):
+    """Starts a program with the rights that the programs of the user have, which are fewer than
+    those of the tests, and returns its process number."""
+    shell = wintypes.DWORD()
+    user32.GetWindowThreadProcessId(user32.GetShellWindow(), ctypes.byref(shell))
+    process = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, shell.value)
+    token = wintypes.HANDLE()
+    copy = wintypes.HANDLE()
+    try:
+        if not (process and
+                advapi32.OpenProcessToken(process, TOKEN_DUPLICATE, ctypes.byref(token)) and
+                advapi32.DuplicateTokenEx(
+                    token, TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE |
+                    TOKEN_ADJUST_DEFAULT | TOKEN_ADJUST_SESSIONID, None, SECURITY_IMPERSONATION,
+                    TOKEN_PRIMARY, ctypes.byref(copy))):
+            raise OSError("cannot take the rights of the desktop (error %d)" %
+                          ctypes.get_last_error())
+        startup = StartupInfo()
+        startup.cb = ctypes.sizeof(startup)
+        started = ProcessInformation()
+        if not advapi32.CreateProcessWithTokenW(
+                copy, 0, None, ctypes.create_unicode_buffer(command_line), 0, None, None,
+                ctypes.byref(startup), ctypes.byref(started)):
+            raise OSError("cannot start %s (error %d)" % (command_line, ctypes.get_last_error()))
+        kernel32.CloseHandle(started.hThread)
+        kernel32.CloseHandle(started.hProcess)
+        return started.dwProcessId
+    finally:
+        for handle in (copy, token, process):
+            if handle:
+                kernel32.CloseHandle(handle)
 
 
 def wait_for(condition, seconds, step=0.05):
@@ -211,17 +288,31 @@ class Window:
         user32.GetWindowRect(self.handle, ctypes.byref(rect))
         return rect.left, rect.top, rect.right, rect.bottom
 
-    def texts(self):
-        """Everything that is written in the window."""
+    def control(self, name, action):
+        """Uses a control of the window, given the end of its name, and returns what the script
+        prints. It finds the control as $control."""
         return powershell(
             "Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes\n"
-            "$w = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]%d)\n"
-            "$w.FindAll([System.Windows.Automation.TreeScope]::Descendants, "
+            "$window = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]%d)\n"
+            "$control = $window.FindAll([System.Windows.Automation.TreeScope]::Descendants, "
             "[System.Windows.Automation.Condition]::TrueCondition) | "
-            "ForEach-Object { $_.Current.Name } | Where-Object { $_ }" % self.handle)
+            "Where-Object { $_.Current.AutomationId -like '*%s' } | Select-Object -First 1\n"
+            "%s" % (self.handle, name, action))
+
+    def type_into(self, name, text):
+        self.control(name, "$control.GetCurrentPattern([System.Windows.Automation.ValuePattern]::"
+                           "Pattern).SetValue('%s')" % text)
+
+    def read_from(self, name):
+        return self.control(name, "$control.GetCurrentPattern([System.Windows.Automation."
+                                  "ValuePattern]::Pattern).Current.Value")
+
+    def push(self, name):
+        return self.control(name, "$control.GetCurrentPattern([System.Windows.Automation."
+                                  "InvokePattern]::Pattern).Invoke()")
 
     def close(self):
-        user32.PostMessageW(self.handle, WM_CLOSE, 0, None)
+        user32.PostMessageW(self.handle, WM_CLOSE, 0, 0)
 
     def describe(self):
         left, top, right, bottom = self.rectangle()
@@ -244,6 +335,14 @@ def windows(kind=None, visible=None):
             (visible is None or w.visible() == visible)]
 
 
+def clear_desktop():
+    """Puts away all windows, so that no click can end up in the console of the build machine."""
+    for window in windows(visible=True):
+        if window.kind not in ("Progman", "Shell_TrayWnd", "Windows.UI.Core.CoreWindow") and \
+                window.title():
+            user32.ShowWindowAsync(window.handle, SW_MINIMIZE)
+
+
 def foreground_window():
     handle = user32.GetForegroundWindow()
     return Window(handle) if handle else None
@@ -261,7 +360,8 @@ def show_ribbon():
 
 def _open_explorer(arguments, seconds):
     before = {w.handle for w in windows("CabinetWClass")}
-    subprocess.Popen("explorer.exe " + arguments)
+    # Explorer hands this over to the process that the taskbar belongs to, as for a double click
+    run_as_user("explorer.exe " + arguments)
     opened = wait_for(lambda: [w for w in windows("CabinetWClass", visible=True)
                                if w.handle not in before], seconds)
     if not opened:
@@ -281,11 +381,14 @@ def open_folder_of(path, seconds=30):
     return _open_explorer('/select,"%s"' % path, seconds)
 
 
-def click_into_folder(window):
-    """Clicks where no files are, as a user does before pasting."""
+def free_place(window):
+    """Where no files are in a window of Explorer."""
     left, top, right, bottom = window.rectangle()
-    click(left + (right - left) * 7 // 10, top + (bottom - top) * 8 // 10)
-    time.sleep(0.2)
+    x, y = left + (right - left) * 7 // 10, top + (bottom - top) * 8 // 10
+    under = user32.GetAncestor(user32.WindowFromPoint(wintypes.POINT(x, y)), GA_ROOT)
+    if under != window.handle:
+        raise RuntimeError("%s is covered by %s" % (window.describe(), Window(under).describe()))
+    return x, y
 
 
 # the clipboard
@@ -304,6 +407,12 @@ class Clipboard:
 
     def __exit__(self, *_):
         user32.CloseClipboard()
+
+
+def has_format(name):
+    """Whether the clipboard has the format. Other programs can use the clipboard meanwhile."""
+    number = CF_HDROP if name == "CF_HDROP" else user32.RegisterClipboardFormatW(name)
+    return bool(user32.IsClipboardFormatAvailable(number))
 
 
 def clipboard_formats():
@@ -335,6 +444,21 @@ def clipboard_text():
             kernel32.GlobalUnlock(data)
 
 
+def wait_for_text(text, seconds):
+    """Waits until the text is on the clipboard, and returns whether it is."""
+    seen = None
+
+    def arrived():
+        # don't keep others from using the clipboard as long as nothing has changed
+        nonlocal seen
+        number = user32.GetClipboardSequenceNumber()
+        if number == seen:
+            return False
+        seen = number
+        return clipboard_text() == text
+    return wait_for(arrived, seconds, 0.005)
+
+
 def copy_text(text):
     """Puts text on the clipboard, like a program that copies."""
     # Windows wants a window for that
@@ -351,6 +475,41 @@ def copy_text(text):
                 raise OSError("cannot copy (error %d)" % ctypes.get_last_error())
     finally:
         user32.DestroyWindow(window)
+
+
+# programs and files
+
+def processes(name):
+    """The running processes of a program: their numbers and their sessions."""
+    output = subprocess.run(["tasklist.exe", "/fi", "imagename eq " + name, "/fo", "csv", "/nh"],
+                            stdout=subprocess.PIPE, universal_newlines=True, check=True).stdout
+    found = []
+    for line in output.splitlines():
+        fields = line.strip().strip('"').split('","')
+        if len(fields) >= 4:
+            found.append((int(fields[1]), int(fields[3])))
+    return found
+
+
+def in_use(path):
+    """Whether a program still works on the file."""
+    try:
+        os.rename(path, path)
+        return False
+    except OSError:
+        return os.path.exists(path)
+
+
+def take_picture(path):
+    """Takes a picture of the screen, in the background."""
+    script = ("Add-Type -AssemblyName System.Drawing\n"
+              "$picture = New-Object System.Drawing.Bitmap %d, %d\n"
+              "$graphics = [System.Drawing.Graphics]::FromImage($picture)\n"
+              "$graphics.CopyFromScreen(0, 0, 0, 0, $picture.Size)\n"
+              "$picture.Save('%s')\n" % (screen_size() + (path,)))
+    subprocess.Popen(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL)
 
 
 # the session

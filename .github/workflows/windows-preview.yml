@@ -11,23 +11,6 @@ env:
   B_BUILD_TYPE: Release
 
 jobs:
-  # temporary: what the desktop of the build machine lets a test do
-  win-probe:
-    name: Windows desktop probe
-    runs-on: windows-2022
-    timeout-minutes: 15
-
-    steps:
-      - uses: actions/checkout@v4
-      - name: Look around
-        run: python src/test/installed/probe.py desktop mouse
-      - name: Use Explorer
-        timeout-minutes: 5
-        run: python src/test/installed/probe.py explorer
-      - name: Leave the console
-        timeout-minutes: 5
-        run: python src/test/installed/probe.py disconnected
-
   win-release:
     name: Windows Qt6 release installer
     runs-on: windows-2022
@@ -138,3 +121,39 @@ jobs:
             "::error title=End of the log::" + (Get-End ($lines -join '%0A'))
             exit 1
           }
+
+  # installs InputLeap on a computer of its own and uses it like a user does: with the mouse, the
+  # keyboard, the clipboard and Explorer.  only the other computer is simulated.
+  win-installed:
+    name: Windows installed program
+    runs-on: windows-2022
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: read
+    env:
+      PYTHONUTF8: 1
+      PYTHONUNBUFFERED: 1
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # temporary: the installer of an earlier build, while the test itself is being written
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-installer-preview
+          path: installer
+          run-id: 53061616288
+          github-token: ${{ github.token }}
+
+      - name: Use the installed program
+        run: |
+          $installer = Get-ChildItem -Path installer -Filter *.exe | Select-Object -First 1
+          python src/test/installed/run_windows.py $installer.FullName results
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: windows-installed-results
+          path: results
+          if-no-files-found: ignore
