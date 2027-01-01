@@ -45,8 +45,10 @@ namespace inputleap {
 
 /// helper -> core: the helper has started. Payload: its windows and process, see encode_clipboard_helper_hello().
 constexpr std::uint32_t kClipboardHelperHelloMagic = 0x494C4348;   // "ILCH"
-/// core -> helper: capture the clipboard now. No payload.
-constexpr std::uint32_t kClipboardHelperRequestMagic = 0x494C4352; // "ILCR"
+/// core -> helper: capture the clipboard now. The only message that is posted, under this number
+/// (WM_APP + 100), and not sent with WM_COPYDATA: the helper may be sending a capture to the core at
+/// the same moment, and each of them would wait for the other one.
+constexpr std::uint32_t kClipboardHelperRequestMessage = 0x8064;
 /// helper -> core: the captured contents. Payload: see encode_clipboard_capture().
 constexpr std::uint32_t kClipboardHelperCaptureMagic = 0x494C4343; // "ILCC"
 /// helper -> core, in answer to a request: the clipboard holds InputLeap's own contents, so there

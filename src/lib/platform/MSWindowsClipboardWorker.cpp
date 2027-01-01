@@ -1577,18 +1577,11 @@ void MSWindowsClipboardWorker::check_helper()
 
 bool MSWindowsClipboardWorker::request_helper_capture()
 {
-    COPYDATASTRUCT data;
-    data.dwData = kClipboardHelperRequestMagic;
-    data.cbData = 0;
-    data.lpData = nullptr;
-    DWORD_PTR result = 0;
-    if (!SendMessageTimeoutW(helper_window_, WM_COPYDATA, reinterpret_cast<WPARAM>(window_),
-                             reinterpret_cast<LPARAM>(&data), SMTO_ABORTIFHUNG | SMTO_BLOCK, 1000,
-                             &result)) {
+    if (!PostMessageW(helper_window_, kClipboardHelperRequestMessage, 0, 0)) {
         LOG_DEBUG("the clipboard helper does not take requests (error %lu)", GetLastError());
         return false;
     }
-    return result != 0;
+    return true;
 }
 
 void MSWindowsClipboardWorker::on_helper_hello(const COPYDATASTRUCT* data)

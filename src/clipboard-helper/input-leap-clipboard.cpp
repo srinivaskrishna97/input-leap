@@ -101,6 +101,8 @@ HWND g_core = nullptr;
 int g_retries = 0;
 // whether the core asked for a capture that has not been answered yet
 bool g_requested = false;
+// the clipboard sequence number of the latest capture that the core has
+DWORD g_sent_sequence = 0;
 
 // where the core takes requests for the contents of files, and where it sends them
 HWND g_core_files = nullptr;
@@ -293,8 +295,11 @@ void capture_and_send()
         }
     }
     g_requested = false;
-    if (!send_to_core(kClipboardHelperCaptureMagic,
-                      encode_clipboard_capture(sequence, data->data()))) {
+    if (send_to_core(kClipboardHelperCaptureMagic,
+                     encode_clipboard_capture(sequence, data->data()))) {
+        g_sent_sequence = sequence;
+    }
+    else {
         LOG_WARN("the core did not take the clipboard contents");
     }
 }
@@ -466,17 +471,14 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
         }
         return 0;
 
-    case WM_COPYDATA: {
-        // the core asks for a capture
-        const auto* data = reinterpret_cast<const COPYDATASTRUCT*>(lparam);
-        if (data != nullptr && data->dwData == inputleap::kClipboardHelperRequestMagic) {
+    case kClipboardHelperRequestMessage:
+        // the core asks for a capture, maybe for one that was on its way already
+        if (g_sent_sequence == 0 || g_sent_sequence != GetClipboardSequenceNumber()) {
             g_retries = 0;
             g_requested = true;
             schedule_capture(USER_TIMER_MINIMUM);
-            return TRUE;
         }
-        return FALSE;
-    }
+        return 0;
 
     case WM_CLOSE:
         KillTimer(hwnd, kCaptureTimer);

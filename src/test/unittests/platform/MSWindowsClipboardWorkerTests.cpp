@@ -1002,6 +1002,26 @@ TEST_F(MSWindowsClipboardHelperTests, files_of_an_older_version_take_the_old_way
     EXPECT_EQ(contents_of(files[0]), "abcdef");
 }
 
+TEST_F(MSWindowsClipboardHelperTests, something_copied_here_is_captured_without_delay)
+{
+    // the worker asks the helper for a capture just when the helper sends it
+    CopyingApplication application;
+    for (int i = 0; i < 10; ++i) {
+        ASSERT_TRUE(application.open());
+        ASSERT_TRUE(application.put_text());
+        application.close();
+        const auto begin = std::chrono::steady_clock::now();
+        worker_->request_capture();
+        auto waited = std::chrono::steady_clock::duration::zero();
+        while (!worker_->current_snapshot() && waited < std::chrono::seconds(5)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            waited = std::chrono::steady_clock::now() - begin;
+        }
+        ASSERT_TRUE(worker_->current_snapshot());
+        EXPECT_LT(std::chrono::duration_cast<std::chrono::milliseconds>(waited).count(), 800);
+    }
+}
+
 TEST(MSWindowsClipboardHelperProgramTests, ends_without_the_core)
 {
     // in place of the window of a core, which then disappears because the core is killed
