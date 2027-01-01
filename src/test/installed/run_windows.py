@@ -16,6 +16,7 @@ import ssl
 import struct
 import subprocess
 import sys
+import threading
 import time
 import traceback
 
@@ -161,8 +162,8 @@ class AsPc:
         self.other.disconnect()
         tell_service([])
 
-    def reconnect(self, seconds=30):
-        self.other.connect(("127.0.0.1", PORT), self._tls, seconds)
+    def reconnect(self, seconds=30, buffer=None):
+        self.other.connect(("127.0.0.1", PORT), self._tls, seconds, buffer)
 
     def leave(self):
         """The mouse goes to the other computer."""
@@ -503,6 +504,50 @@ def fast_network(role):
         seen["took"], file.size / seen["took"] / 1e6, seen["mouse"], seen["log"])
 
 
+def paste_goes_on(role):
+    """A paste goes on while the user works on the other computer and copies something else"""
+    files = [SimulatedFile("Videos/one.mp4", 500 * 1000 * 1000),
+             SimulatedFile("Videos/two.mp4", 200 * 1000 * 1000),
+             SimulatedFile("Videos/more/three.mp4", 100 * 1000 * 1000),
+             SimulatedFile("Videos/more/list.txt", 17)]
+    folder = new_folder("goes on")
+    paths = [os.path.join(folder, file.path.replace("/", "\\")) for file in files]
+    window = desktop.open_folder(folder)
+    offer_files(role, files, ["Videos", "Videos/more"])
+    role.other.rate = CABLE
+    paste_into(window, role)
+    check(role.other.wait(lambda: len(role.other.file_requests) > 50, 20),
+          "the paste does not start")
+
+    role.leave()
+    there = "copied there during the paste"
+    role.other.copy_text(there)
+    time.sleep(0.2)
+    role.enter()
+    begin = time.monotonic()
+    check(desktop.wait_for_text(there, 3),
+          "the text from there is not here, but %s" % desktop.clipboard_formats())
+    delay = time.monotonic() - begin
+    here = "copied here during the paste"
+    desktop.copy_text(here)
+    time.sleep(0.1)
+    role.leave()
+    check(role.other.wait(lambda: received_text(role.other, here), 3),
+          "the text from here is not there")
+    role.enter()
+    check(not os.path.exists(paths[1]), "the first file had arrived before all of this was done")
+
+    def ended():
+        check(not window.hung(), "Explorer does not respond")
+        return all(os.path.exists(path) and not desktop.in_use(path) for path in paths)
+    check(desktop.wait_for(ended, 40), "only these are here: %s" % [
+        file.path for file, path in zip(files, paths) if os.path.exists(path)])
+    for file, path in zip(files, paths):
+        check(file.is_same_as(path), "%s is damaged" % file.path)
+    return ("the text from there was here after %s, and all files of the folder came after that" %
+            milliseconds(delay))
+
+
 def cancelled(role):
     """A user can cancel a paste, and then nothing goes on in the background"""
     file = SimulatedFile("Too large.iso", 3000 * 1000 * 1000)
@@ -628,8 +673,9 @@ def files_from_here(role):
             ("Holiday/notes/plan.txt", files[1].size)], "the list is wrong: %s" % entries)
         time.sleep(1)
         check(not role.other.parts, "they were sent before they were asked for")
-        begin = time.monotonic()
+        took = None
         for file in files:
+            begin = time.monotonic()
             pieces = []
             index = [path for path, _ in entries].index(file.path)
             arrived = role.other.fetch_file(wanted, index, file.size, pieces.append, 30)
@@ -638,10 +684,71 @@ def files_from_here(role):
             for piece in pieces:
                 check(piece == file.read(position, len(piece)), "%s is damaged" % file.path)
                 position += len(piece)
-        took = time.monotonic() - begin
+            took = took or time.monotonic() - begin
+            # the files that follow are still wanted then
+            desktop.copy_text("something else")
+            time.sleep(0.5)
     finally:
         role.enter()
-    return "a folder with 200 MB went over in %.1f s" % took
+    return "a file of 200 MB went over in %.1f s, another one after something else was copied" % took
+
+
+def mouse_beside_a_file(role):
+    """The mouse keeps up on the laptop while a large file goes there over a slow network"""
+    file = SimulatedFile("Concert.mp4", 200 * 1000 * 1000)
+    source = new_folder("slow")
+    write_file(source, file)
+    role.other.disconnect()
+    # a real network holds little of what is on its way, unlike Windows within one computer
+    role.reconnect(buffer=32 * 1024)
+    known = len(role.other.offers)
+    copy_in_explorer(os.path.join(source, file.path))
+    time.sleep(0.3)
+    role.leave()
+    step = 4
+
+    def delays(seconds):
+        nonlocal step
+        found = []
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            step = -step
+            before = role.other.position
+            begin = time.perf_counter()
+            # up and down, as the edge to the PC is close
+            desktop.move_mouse(0, step)
+            check(role.other.wait(lambda: role.other.position != before, 3),
+                  "the mouse does not move on the laptop")
+            found.append(time.perf_counter() - begin)
+            time.sleep(0.02)
+        found.sort()
+        return "%s, %s at most" % (milliseconds(found[len(found) // 2]), milliseconds(found[-1]))
+    try:
+        offer = role.other.wait(lambda: [o for o in role.other.offers[known:] if
+                                         o["formats"] >> FILES & 1], 5)
+        check(offer, "the file is not offered: %s" % role.other.offers[known:])
+        facts = ["without a file it was late by " + delays(0.5)]
+        for megabytes in (100, 30, 5):
+            speed = megabytes * 1000 * 1000
+            role.other.slow_down(speed)
+            amount = min(file.size, speed * 2)
+            arrived = []
+            fetch = threading.Thread(target=role.other.fetch_file, args=(
+                offer[0]["hash"], 0, amount, lambda data: arrived.append(len(data)), 20))
+            begin = time.monotonic()
+            fetch.start()
+            time.sleep(0.3)
+            late = delays(1.2)
+            fetch.join()
+            facts.append("at %d MB/s (%.0f were reached) by %s" % (
+                megabytes, sum(arrived) / 1e6 / (time.monotonic() - begin), late))
+            check(sum(arrived) == amount, "only %d bytes have arrived" % sum(arrived))
+    finally:
+        role.other.slow_down(None)
+        role.enter()
+        role.other.disconnect()
+        role.reconnect()
+    return "; ".join(facts)
 
 
 def window_keeps_the_address(role):
@@ -925,8 +1032,8 @@ class Tests:
 
 
 BOTH_WAYS = [text_from_there, text_from_here, text_from_a_program, large_file, fast_network,
-             cancelled, small_files, lost_connection, files_from_here, text_from_there,
-             text_from_here]
+             paste_goes_on, cancelled, small_files, lost_connection, files_from_here,
+             text_from_there, text_from_here]
 
 
 def main():
@@ -962,8 +1069,8 @@ def main():
         pc = AsPc()
         if tests.run("A laptop connects to this computer", pc.start):
             tests.run_all(pc, [crossing] + BOTH_WAYS + [
-                crash, text_from_there, service_restart, text_from_here, update, sign_in_screen,
-                signed_in])
+                mouse_beside_a_file, crash, text_from_there, service_restart, text_from_here,
+                update, sign_in_screen, signed_in])
     finally:
         for name in ("input-leap.log", "input-leapd.log"):
             if os.path.exists(os.path.join(LOGS, name)):

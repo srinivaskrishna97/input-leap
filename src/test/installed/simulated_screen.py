@@ -167,6 +167,9 @@ class Link:
     def __init__(self, connection):
         connection.setblocking(False)
         self._connection = connection
+        # bytes per second that arrive at most, or None
+        self.speed = None
+        self._arrived_at = 0
         # an encrypted connection can only be used by one thread at a time
         self._use = threading.Lock()
         self._turn = threading.Lock()
@@ -198,7 +201,7 @@ class Link:
             try:
                 with self._use:
                     try:
-                        data = self._connection.recv(256 * 1024)
+                        data = self._connection.recv(8 * 1024 if self.speed else 256 * 1024)
                     except self.WAIT:
                         data = None
                 if data is None:
@@ -207,8 +210,17 @@ class Link:
                     return None
                 else:
                     self._received += data
+                    self._take_time(len(data))
             except (OSError, ValueError):
                 return None
+
+    def _take_time(self, size):
+        if self.speed:
+            now = time.monotonic()
+            self._arrived_at = max(self._arrived_at, now - 0.01) + size / self.speed
+            # Windows cannot wait for much less than that
+            if self._arrived_at - now > 0.002:
+                time.sleep(self._arrived_at - now)
 
     def close(self):
         """Ends the connection at once, as if the cable had been pulled out."""
@@ -264,6 +276,12 @@ class SimulatedScreen:
 
     def connected(self):
         return self._link is not None
+
+    def slow_down(self, speed):
+        """Lets only so many bytes per second arrive, or as many as possible if it is None."""
+        link = self._link
+        if link:
+            link.speed = speed
 
     def disconnect(self):
         """Loses the connection."""
@@ -402,7 +420,8 @@ class SimulatedScreen:
     def _send_chunk(self, link, number, mark, data):
         if self.rate:
             now = time.monotonic()
-            self._free_at = max(self._free_at, now) + len(data) / self.rate
+            # waiting takes a little longer than asked for, which is made up for
+            self._free_at = max(self._free_at, now - 0.05) + len(data) / self.rate
             if self._free_at - now > 0.02:
                 time.sleep(self._free_at - now)
         link.send(b"DCLZ" + struct.pack(">BIBI", number, self.sequence, mark, len(data)), data)
@@ -487,12 +506,17 @@ class SimulatedLaptop(SimulatedScreen):
         self.position = (0, 0)
         self.input = []
 
-    def connect(self, address, tls=None, seconds=30):
-        """Connects, and keeps trying like a real one."""
+    def connect(self, address, tls=None, seconds=30, buffer=None):
+        """Connects, and keeps trying like a real one. Windows holds as many bytes for it as the
+        buffer takes."""
         end = time.monotonic() + seconds
         while True:
             try:
-                connection = socket.create_connection(address, timeout=5)
+                connection = socket.socket()
+                if buffer:
+                    connection.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, buffer)
+                connection.settimeout(5)
+                connection.connect(address)
                 if tls:
                     connection = tls.wrap_socket(connection)
                 self.start(connection)
