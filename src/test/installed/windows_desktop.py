@@ -20,6 +20,8 @@ HWND_MESSAGE = -3
 SMTO_ABORTIFHUNG = 0x0002
 WM_GETTEXT = 0x000D
 WM_CLOSE = 0x0010
+PBM_GETRANGE = 0x0407
+PBM_GETPOS = 0x0408
 SW_MINIMIZE = 6
 GA_ROOT = 2
 
@@ -94,7 +96,10 @@ _declare(user32, "SendInput", wintypes.UINT, wintypes.UINT, ctypes.POINTER(Input
 _declare(user32, "GetCursorPos", wintypes.BOOL, ctypes.POINTER(wintypes.POINT))
 _declare(user32, "GetSystemMetrics", ctypes.c_int, ctypes.c_int)
 _declare(user32, "MapVirtualKeyW", wintypes.UINT, wintypes.UINT, wintypes.UINT)
+_declare(user32, "GetAsyncKeyState", ctypes.c_short, ctypes.c_int)
+_declare(user32, "GetWindowTextW", ctypes.c_int, wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
 _declare(user32, "EnumWindows", wintypes.BOOL, WNDENUMPROC, wintypes.LPARAM)
+_declare(user32, "EnumChildWindows", wintypes.BOOL, wintypes.HWND, WNDENUMPROC, wintypes.LPARAM)
 _declare(user32, "IsWindowVisible", wintypes.BOOL, wintypes.HWND)
 _declare(user32, "IsWindow", wintypes.BOOL, wintypes.HWND)
 _declare(user32, "IsHungAppWindow", wintypes.BOOL, wintypes.HWND)
@@ -363,13 +368,47 @@ class Window:
     def hung(self):
         return bool(user32.IsHungAppWindow(self.handle))
 
-    def title(self):
-        # asks the window, but does not wait for one that is busy
-        text = ctypes.create_unicode_buffer(512)
+    def ask(self, message, number=0, text=None):
+        """Sends a message to the window, but does not wait for one that is busy."""
         result = ctypes.c_size_t()
-        user32.SendMessageTimeoutW(self.handle, WM_GETTEXT, 512, text, SMTO_ABORTIFHUNG, 1000,
+        user32.SendMessageTimeoutW(self.handle, message, number, text, SMTO_ABORTIFHUNG, 1000,
                                    ctypes.byref(result))
+        return result.value
+
+    def title(self):
+        """The title of a window, which Windows knows even if the window is busy."""
+        text = ctypes.create_unicode_buffer(512)
+        user32.GetWindowTextW(self.handle, text, 512)
         return text.value
+
+    def text(self):
+        """What a control in a window says."""
+        text = ctypes.create_unicode_buffer(512)
+        self.ask(WM_GETTEXT, 512, text)
+        return text.value
+
+    def children(self):
+        handles = []
+
+        def add(handle, _):
+            handles.append(handle)
+            return True
+
+        user32.EnumChildWindows(self.handle, WNDENUMPROC(add), 0)
+        return [Window(handle) for handle in handles]
+
+    def texts(self):
+        """What can be read in the window, as far as it consists of classic controls."""
+        found = [child.text() for child in self.children() if child.visible()]
+        return [text for text in found if text]
+
+    def progress(self):
+        """How far the progress bar in the window is, in percent, or None if it has none."""
+        for child in self.children():
+            if child.kind == "msctls_progress32":
+                low, high = child.ask(PBM_GETRANGE, 1), child.ask(PBM_GETRANGE, 0)
+                return 100 * (child.ask(PBM_GETPOS) - low) // max(high - low, 1)
+        return None
 
     def rectangle(self):
         rect = wintypes.RECT()
@@ -398,6 +437,24 @@ class Window:
     def push(self, name):
         return self.control(name, "$control.GetCurrentPattern([System.Windows.Automation."
                                   "InvokePattern]::Pattern).Invoke()")
+
+    def place_of(self, name):
+        """Where a file or folder is in a window of Explorer."""
+        said = powershell(
+            "Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes\n"
+            "$window = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]%d)\n"
+            "$kind = New-Object System.Windows.Automation.PropertyCondition("
+            "[System.Windows.Automation.AutomationElement]::ControlTypeProperty, "
+            "[System.Windows.Automation.ControlType]::ListItem)\n"
+            "$item = $window.FindAll([System.Windows.Automation.TreeScope]::Descendants, $kind) | "
+            "Where-Object { $_.Current.Name -eq '%s' } | Select-Object -First 1\n"
+            "if ($item) { $place = $item.Current.BoundingRectangle; "
+            "'{0} {1}' -f [int]($place.X + [Math]::Min(50, $place.Width / 2)), "
+            "[int]($place.Y + $place.Height / 2) }\n" % (self.handle, name))
+        numbers = said.split()
+        if len(numbers) != 2 or not all(number.isdigit() for number in numbers):
+            raise RuntimeError("'%s' is not in %s: %s" % (name, self.describe(), said))
+        return int(numbers[0]), int(numbers[1])
 
     def close(self):
         user32.PostMessageW(self.handle, WM_CLOSE, 0, 0)
@@ -469,14 +526,19 @@ def open_folder_of(path, seconds=30):
     return _open_explorer('/select,"%s"' % path, seconds)
 
 
-def bring_to_front(window):
-    """Clicks on the title of a window, to the left of its buttons."""
-    _, top, right, _ = window.rectangle()
-    click(right - 220, top + 14)
-    if not wait_for(lambda: user32.GetForegroundWindow() == window.handle, 3):
-        front = foreground_window()
-        raise RuntimeError("%s does not come to the front, there is %s" % (
-            window.describe(), front.describe() if front else "nothing"))
+def held_keys():
+    """The codes of the keys and mouse buttons that are held down."""
+    return [code for code in range(1, 255) if user32.GetAsyncKeyState(code) & 0x8000]
+
+
+def keyboard():
+    """What gets the keys that are pressed, and which are held down."""
+    return powershell(
+        "Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes\n"
+        "$focus = [System.Windows.Automation.AutomationElement]::FocusedElement.Current\n"
+        "'the keyboard is at \"{0}\", {1}, class {2}, of process {3}' -f $focus.Name, "
+        "$focus.ControlType.ProgrammaticName, $focus.ClassName, $focus.ProcessId\n") + \
+        ", held down: %s" % held_keys()
 
 
 def free_place(window):

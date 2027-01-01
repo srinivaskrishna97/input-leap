@@ -73,22 +73,19 @@ class SimulatedFile:
         self.changed = changed
 
     def block(self, number):
-        # every block is different, so that it is noticed if one is at the wrong place
-        begin = (number * 4099 + len(self.path) * 17) % self.BLOCK
-        size = min(self.BLOCK, self.size - number * self.BLOCK)
-        return self._random[begin:begin + size]
+        return self.read(number * self.BLOCK, self.BLOCK)
 
     def read(self, offset, length):
         pieces = []
-        while length > 0:
-            number, begin = divmod(offset, self.BLOCK)
-            piece = self.block(number)[begin:begin + length]
-            if not piece:
-                break
-            pieces.append(piece)
-            offset += len(piece)
-            length -= len(piece)
-        return b"".join(pieces)
+        end = min(offset + length, self.size)
+        while offset < end:
+            number, place = divmod(offset, self.BLOCK)
+            size = min(end - offset, self.BLOCK - place)
+            # every block is different, so that it is noticed if one is at the wrong place
+            begin = (number * 4099 + len(self.path) * 17) % self.BLOCK + place
+            pieces.append(self._random[begin:begin + size])
+            offset += size
+        return pieces[0] if len(pieces) == 1 else b"".join(pieces)
 
     def is_same_as(self, path):
         """Compares a real file with this one."""
@@ -175,8 +172,9 @@ class Link:
         self._turn = threading.Lock()
         self._received = bytearray()
 
-    def send(self, message):
-        data = memoryview(struct.pack(">I", len(message)) + message)
+    def send(self, *message):
+        """Sends a message, which may consist of several parts."""
+        data = memoryview(b"".join((struct.pack(">I", sum(map(len, message))),) + message))
         with self._turn:
             while data:
                 with self._use:
@@ -407,7 +405,7 @@ class SimulatedScreen:
             self._free_at = max(self._free_at, now) + len(data) / self.rate
             if self._free_at - now > 0.02:
                 time.sleep(self._free_at - now)
-        link.send(b"DCLZ" + struct.pack(">BIBI", number, self.sequence, mark, len(data)) + data)
+        link.send(b"DCLZ" + struct.pack(">BIBI", number, self.sequence, mark, len(data)), data)
 
     # the clipboard of the other screen
 

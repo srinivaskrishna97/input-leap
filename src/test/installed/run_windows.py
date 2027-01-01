@@ -9,6 +9,7 @@ pastes, and takes the user off the screen.
 
 import hashlib
 import os
+import re
 import shutil
 import socket
 import ssl
@@ -194,7 +195,7 @@ class AsPc:
         desktop.click(x, y)
 
     def mouse_delay(self):
-        """How long the mouse takes to follow the hand."""
+        """How long the mouse takes to follow the hand, in seconds."""
         before = desktop.mouse_position()
         self._step = -self._step
         begin = time.perf_counter()
@@ -286,13 +287,23 @@ def copy_in_explorer(path):
     """Copies a file or folder with Ctrl+C. Returns the window."""
     desktop.copy_text("something else")
     window = desktop.open_folder_of(path)
-    desktop.bring_to_front(window)
-    for _ in range(4):
+    for _ in range(3):
+        # a click on a file that is selected already would be taken for the wish to rename it
+        desktop.click(*desktop.free_place(window))
+        desktop.click(*window.place_of(os.path.basename(path)))
+        time.sleep(0.3)
         desktop.press("ctrl", "c")
         if desktop.wait_for(lambda: desktop.has_format("CF_HDROP"), 2):
             return window
-    raise Failure("Explorer does not copy, there is %s on the clipboard" %
-                  desktop.clipboard_formats())
+    raise Failure("Explorer does not copy, there is %s on the clipboard; %s" %
+                  (desktop.clipboard_formats(), desktop.keyboard()))
+
+
+def copying(window, known):
+    """The window in which Windows shows how far a paste into a folder is, or None."""
+    found = [w for w in desktop.windows(visible=True) if w.process == window.process and
+             w.handle not in known and w.kind in ("#32770", "OperationStatusWindow")]
+    return found[0] if found else None
 
 
 def close_windows(*kinds):
@@ -409,11 +420,50 @@ def crossing(role):
     return "15 times, it was off by %d pixels at most" % worst
 
 
+def paste_large(role, window, folder, file, picture=None):
+    """Pastes a large file and watches what the user sees meanwhile. Returns how long it took, until
+    when Windows showed its progress, what it showed, and how late the mouse was."""
+    path = os.path.join(folder, file.path)
+    known = {w.handle for w in desktop.windows()}
+    position = log_size()
+    paste_into(window, role)
+    pasted = time.monotonic()
+    shown = None
+    texts = []
+    bar = []
+    delays = []
+    while True:
+        now = time.monotonic() - pasted
+        check(now < 60, "it is not here after a minute; windows: %s" % [
+            w.describe() for w in desktop.windows(visible=True) if w.handle not in known])
+        check(not window.hung(), "Explorer did not respond after %.1f s" % now)
+        progress = copying(window, known)
+        if progress:
+            shown = now if shown is None else shown
+            bar.append(progress.progress())
+            if now > 2.5 and not texts:
+                texts = [progress.title()] + progress.texts()
+                if picture:
+                    desktop.take_picture(os.path.join(RESULTS, picture))
+        elif os.path.exists(path) and os.path.getsize(path) == file.size and \
+                not desktop.in_use(path):
+            break
+        delays.append(role.mouse_delay())
+        time.sleep(0.05)
+    took = time.monotonic() - pasted
+    check(file.is_same_as(path), "the file is damaged")
+    log = [line for line in log_since(position) if " were read in " in line]
+    return {"pasted": pasted, "took": took, "shown": shown, "texts": texts,
+            "bar": [far for far in bar if far is not None], "path": path,
+            "log": log[-1].split(": ", 1)[-1] if log else "no time in the log", "mouse":
+            "the mouse was late by %s, %s at most" % (
+                milliseconds(sorted(delays)[len(delays) // 2]), milliseconds(max(delays)))}
+
+
 def large_file(role):
     """A large file is downloaded when it is pasted, and not before"""
     file = SimulatedFile("Large video.mp4", 600 * 1000 * 1000, 133500000000000000)
     folder = new_folder("large")
-    path = os.path.join(folder, file.path)
     # a window of Explorer that is open already looks at the clipboard
     window = desktop.open_folder(folder)
     offer_files(role, [file])
@@ -422,49 +472,66 @@ def large_file(role):
           len(role.other.file_requests))
 
     role.other.rate = CABLE
-    known = {w.handle for w in desktop.windows()}
     begin = time.monotonic()
-    paste_into(window, role)
-    pasted = time.monotonic()
-    shown = None
-    titles = []
-    delays = []
-    picture = False
-    while True:
-        now = time.monotonic() - pasted
-        check(now < 60, "it is not here after a minute; seen: %s, windows: %s" % (
-            titles, [w.describe() for w in desktop.windows(visible=True) if w.handle not in known]))
-        check(not window.hung(), "Explorer did not respond after %.1f s" % now)
-        progress = desktop.windows("OperationStatusWindow", visible=True)
-        if progress:
-            shown = now if shown is None else shown
-            title = progress[0].title()
-            if title not in titles:
-                titles.append(title)
-            if not picture and now > 2.5:
-                picture = True
-                desktop.take_picture(os.path.join(RESULTS, "large file %s.png" % role.name))
-        elif os.path.exists(path) and os.path.getsize(path) == file.size and \
-                not desktop.in_use(path):
-            break
-        delays.append(role.mouse_delay())
-        time.sleep(0.05)
-    took = time.monotonic() - pasted
+    seen = paste_large(role, window, folder, file, "large file %s.png" % role.name)
     requests = role.other.file_requests
-    check(file.is_same_as(path), "the file is damaged")
     loaded = sum(length or file.size for _, _, _, _, length in requests)
     check(loaded <= file.size * 1.02, "%d bytes were downloaded for a file of %d" %
           (loaded, file.size))
     check(requests[0][0] >= begin, "the download began before the paste")
-    changed = os.stat(path).st_mtime_ns // 100 + 116444736000000000
+    changed = os.stat(seen["path"]).st_mtime_ns // 100 + 116444736000000000
     check(abs(changed - file.changed) < 20000000, "the date of the file is wrong: %d" % changed)
-    check(shown is not None, "Windows did not show how far it is")
+    check(seen["shown"] is not None, "Windows did not show how far it is")
+    bar = seen["bar"]
+    check(bar and bar[-1] >= bar[0] + 40, "the progress bar does not move: %s" % bar)
     return ("nothing was downloaded in the 6 s before the paste, the first data was asked for %s "
-            "after Ctrl+V, 600 MB took %.1f s, Windows showed its progress after %.1f s (%s), and "
-            "the mouse was late by %s at most" % (
-                milliseconds(requests[0][0] - pasted), took, shown, " ... ".join(
-                    titles if len(titles) < 5 else titles[:2] + titles[-2:]),
-                milliseconds(max(delays))))
+            "after Ctrl+V, 600 MB took %.1f s over a cable that takes 6 s, Windows showed its "
+            "progress after %.1f s (%s; %s %%), and %s (%s)" % (
+                milliseconds(requests[0][0] - seen["pasted"]), seen["took"], seen["shown"],
+                " | ".join(seen["texts"]), bar if len(bar) < 9 else bar[::len(bar) // 8],
+                seen["mouse"], seen["log"]))
+
+
+def fast_network(role):
+    """Pasting a large file keeps up with a fast network"""
+    file = SimulatedFile("Backup.vhdx", 1000 * 1000 * 1000)
+    folder = new_folder("fast")
+    window = desktop.open_folder(folder)
+    offer_files(role, [file])
+    seen = paste_large(role, window, folder, file)
+    return "1 GB took %.1f s, that is %.0f MB/s, and %s (%s)" % (
+        seen["took"], file.size / seen["took"] / 1e6, seen["mouse"], seen["log"])
+
+
+def cancelled(role):
+    """A user can cancel a paste, and then nothing goes on in the background"""
+    file = SimulatedFile("Too large.iso", 3000 * 1000 * 1000)
+    folder = new_folder("cancelled")
+    path = os.path.join(folder, file.path)
+    window = desktop.open_folder(folder)
+    offer_files(role, [file])
+    role.other.rate = CABLE
+    known = {w.handle for w in desktop.windows()}
+    paste_into(window, role)
+    progress = desktop.wait_for(lambda: copying(window, known), 20)
+    check(progress, "Windows does not show how far it is")
+    time.sleep(1)
+    buttons = [child for child in progress.children() if
+               child.text().replace("&", "") == "Cancel"]
+    check(buttons, "it cannot be cancelled: %s" % progress.texts())
+    left, top, right, bottom = buttons[0].rectangle()
+    role.click((left + right) // 2, (top + bottom) // 2)
+    begin = time.monotonic()
+    check(desktop.wait_for(lambda: copying(window, known) is None, 10),
+          "the window stays: %s" % progress.texts())
+    took = time.monotonic() - begin
+    time.sleep(1)
+    asked = len(role.other.file_requests)
+    time.sleep(2)
+    check(len(role.other.file_requests) == asked, "the download goes on")
+    check(not window.hung(), "Explorer does not respond")
+    check(not os.path.exists(path), "an incomplete file is left behind")
+    return "the window was gone %.1f s after the click, and so was the incomplete file" % took
 
 
 def small_files(role):
@@ -517,7 +584,7 @@ def lost_connection(role):
     def message():
         check(not window.hung(), "Explorer does not respond")
         return [w for w in desktop.windows(visible=True) if w.handle not in known and
-                ("rror" in w.title() or "nterrupt" in w.title())]
+                re.search("rror|nterrupt", w.title())]
     try:
         messages = desktop.wait_for(message, 25)
         took = time.monotonic() - begin
@@ -531,6 +598,8 @@ def lost_connection(role):
               "an incomplete file is left behind")
     finally:
         role.reconnect()
+    held = desktop.held_keys()
+    check(not held, "keys stay pressed: %s" % held)
     return "Explorer said '%s' after %.1f s" % (said, took)
 
 
@@ -855,8 +924,9 @@ class Tests:
         return 1 if self.failures else 0
 
 
-BOTH_WAYS = [text_from_there, text_from_here, text_from_a_program, large_file, small_files,
-             lost_connection, files_from_here, text_from_there, text_from_here]
+BOTH_WAYS = [text_from_there, text_from_here, text_from_a_program, large_file, fast_network,
+             cancelled, small_files, lost_connection, files_from_here, text_from_there,
+             text_from_here]
 
 
 def main():
