@@ -64,7 +64,7 @@ Type: filesandordirs; Name: "{commonappdata}\InputLeap"
 
 [UninstallRun]
 Filename: {sys}\net.exe; Parameters: "stop {#MyAppServiceName}"; Flags: runhidden
-Filename: {sys}\taskkill; Parameters: "/f /t /im {#MyAppExeName} /im input-leaps.exe /im input-leapc.exe /im {#MyAppServiceExe}"; Flags: runhidden
+Filename: {sys}\taskkill; Parameters: "/f /t /im {#MyAppExeName} /im input-leaps.exe /im input-leapc.exe /im input-leap-clipboard.exe /im {#MyAppServiceExe}"; Flags: runhidden
 Filename: {sys}\sc.exe; Parameters: "delete {#MyAppServiceName}"; Flags: runhidden
 Filename: {sys}\netsh.exe; Parameters: "advfirewall firewall delete rule name=""{#MyAppListenerDesc}"""; Flags: runhidden
 
@@ -98,7 +98,7 @@ begin
 	Exec(ExpandConstant('{sys}\net.exe'), 'stop {#MyAppServiceName}', '', SW_HIDE,
 	     ewWaitUntilTerminated, ResultCode);
 	Exec(ExpandConstant('{sys}\taskkill.exe'),
-	     '/f /t /im {#MyAppExeName} /im input-leaps.exe /im input-leapc.exe /im {#MyAppServiceExe}',
+	     '/f /t /im {#MyAppExeName} /im input-leaps.exe /im input-leapc.exe /im input-leap-clipboard.exe /im {#MyAppServiceExe}',
 	     '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 	// give the system a moment to release the files
 	Sleep(1000);
