@@ -3,6 +3,7 @@
 import ctypes
 import os
 import platform
+import socket
 import subprocess
 import sys
 import time
@@ -40,6 +41,8 @@ TOKEN_ADJUST_DEFAULT = 0x0080
 TOKEN_ADJUST_SESSIONID = 0x0100
 SECURITY_IMPERSONATION = 2
 TOKEN_PRIMARY = 1
+TOKEN_SESSION_ID = 12
+CREATE_NO_WINDOW = 0x08000000
 
 
 class MouseInput(ctypes.Structure):
@@ -133,6 +136,7 @@ _declare(user32, "GetUserObjectInformationW", wintypes.BOOL, wintypes.HANDLE, ct
          wintypes.LPVOID, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD))
 _declare(kernel32, "GetCurrentThreadId", wintypes.DWORD)
 _declare(kernel32, "GetCurrentProcessId", wintypes.DWORD)
+_declare(kernel32, "GetCurrentProcess", wintypes.HANDLE)
 _declare(kernel32, "ProcessIdToSessionId", wintypes.BOOL, wintypes.DWORD,
          ctypes.POINTER(wintypes.DWORD))
 _declare(kernel32, "WTSGetActiveConsoleSessionId", wintypes.DWORD)
@@ -148,6 +152,12 @@ _declare(advapi32, "DuplicateTokenEx", wintypes.BOOL, wintypes.HANDLE, wintypes.
 _declare(advapi32, "CreateProcessWithTokenW", wintypes.BOOL, wintypes.HANDLE, wintypes.DWORD,
          wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD, wintypes.LPVOID, wintypes.LPCWSTR,
          ctypes.POINTER(StartupInfo), ctypes.POINTER(ProcessInformation))
+_declare(advapi32, "SetTokenInformation", wintypes.BOOL, wintypes.HANDLE, ctypes.c_int,
+         wintypes.LPVOID, wintypes.DWORD)
+_declare(advapi32, "CreateProcessAsUserW", wintypes.BOOL, wintypes.HANDLE, wintypes.LPCWSTR,
+         wintypes.LPWSTR, wintypes.LPVOID, wintypes.LPVOID, wintypes.BOOL, wintypes.DWORD,
+         wintypes.LPVOID, wintypes.LPCWSTR, ctypes.POINTER(StartupInfo),
+         ctypes.POINTER(ProcessInformation))
 
 
 def powershell(script, timeout=60):
@@ -204,6 +214,82 @@ def wait_for(condition, seconds, step=0.05):
 
 
 # the mouse and the keyboard
+#
+# Windows takes input from a program only as long as no window of a program with more rights is in
+# front. InputLeap has the rights of the system, and a window of it is in front while the mouse is on
+# another computer. In place of a real mouse and a real keyboard, which don't have that problem, there
+# is a program with the same rights on the desktop of the user. Only the system itself can start it.
+
+_hands = None
+
+
+def start_hands():
+    """Starts the program that moves the mouse and presses the keys from now on."""
+    global _hands
+    name = "InputLeap test"
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        listener.settimeout(30)
+        program = '"%s" "%s" start-hands %d %d' % (sys.executable, os.path.abspath(__file__),
+                                                   session(), listener.getsockname()[1])
+        for arguments in (["/create", "/tn", name, "/ru", "SYSTEM", "/rl", "HIGHEST", "/sc", "once",
+                           "/st", "00:00", "/tr", program, "/f"], ["/run", "/tn", name]):
+            subprocess.run(["schtasks.exe"] + arguments, stdout=subprocess.DEVNULL, check=True)
+        connection, _ = listener.accept()
+    connection.settimeout(30)
+    connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    said = connection.makefile("r", encoding="utf-8").readline().strip()
+    if said != "ready":
+        raise RuntimeError("cannot use the mouse and the keyboard: " + said)
+    _hands = connection
+    for place in ((200, 200), (300, 250)):
+        move_mouse_to(*place)
+        if not wait_for(lambda: mouse_position() == place, 2, 0.001):
+            raise RuntimeError("the mouse is at %s instead of %s" % (mouse_position(), place))
+
+
+def _start_on_desktop(number, command_line):
+    """Starts a program on the desktop of a session, with the rights of this one."""
+    def done(result):
+        if not result:
+            raise OSError("cannot start %s (error %d)" % (command_line, ctypes.get_last_error()))
+
+    token = wintypes.HANDLE()
+    copy = wintypes.HANDLE()
+    rights = (TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_ADJUST_DEFAULT |
+              TOKEN_ADJUST_SESSIONID)
+    done(advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), rights, ctypes.byref(token)))
+    done(advapi32.DuplicateTokenEx(token, rights, None, SECURITY_IMPERSONATION, TOKEN_PRIMARY,
+                                   ctypes.byref(copy)))
+    done(advapi32.SetTokenInformation(copy, TOKEN_SESSION_ID,
+                                      ctypes.byref(wintypes.DWORD(number)), 4))
+    startup = StartupInfo()
+    startup.cb = ctypes.sizeof(startup)
+    startup.lpDesktop = "winsta0\\default"
+    done(advapi32.CreateProcessAsUserW(
+        copy, None, ctypes.create_unicode_buffer(command_line), None, None, False, CREATE_NO_WINDOW,
+        None, None, ctypes.byref(startup), ctypes.byref(ProcessInformation())))
+
+
+def _be_hands(port):
+    """Takes input from the tests and hands it to Windows, until the tests end."""
+    with socket.create_connection(("127.0.0.1", port), timeout=30) as connection:
+        connection.settimeout(None)
+        connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        connection.sendall(b"ready\n")
+        size = ctypes.sizeof(Input)
+        data = b""
+        while True:
+            more = connection.recv(size - len(data))
+            if not more:
+                return
+            data += more
+            if len(data) == size:
+                taken = user32.SendInput(1, ctypes.byref(Input.from_buffer_copy(data)), size)
+                connection.sendall(b"+" if taken == 1 else b"-")
+                data = b""
+
 
 def _send(kind, **fields):
     data = Input()
@@ -211,8 +297,9 @@ def _send(kind, **fields):
     target = data.u.mi if kind == 0 else data.u.ki
     for name, value in fields.items():
         setattr(target, name, value)
-    if user32.SendInput(1, ctypes.byref(data), ctypes.sizeof(Input)) != 1:
-        raise OSError("Windows did not take the input (error %d)" % ctypes.get_last_error())
+    _hands.sendall(bytes(data))
+    if _hands.recv(1) != b"+":
+        raise OSError("Windows did not take the input")
 
 
 def screen_size():
@@ -379,6 +466,16 @@ def open_folder(path, seconds=30):
 def open_folder_of(path, seconds=30):
     """Opens a window for the folder that the file is in, with the file selected."""
     return _open_explorer('/select,"%s"' % path, seconds)
+
+
+def bring_to_front(window):
+    """Clicks on the title of a window, to the left of its buttons."""
+    _, top, right, _ = window.rectangle()
+    click(right - 220, top + 14)
+    if not wait_for(lambda: user32.GetForegroundWindow() == window.handle, 3):
+        front = foreground_window()
+        raise RuntimeError("%s does not come to the front, there is %s" % (
+            window.describe(), front.describe() if front else "nothing"))
 
 
 def free_place(window):
@@ -565,4 +662,14 @@ def describe():
 
 
 if __name__ == "__main__":
-    print(os.linesep.join(describe()))
+    if sys.argv[1:2] == ["start-hands"]:
+        try:
+            _start_on_desktop(int(sys.argv[2]), '"%s" "%s" hands %s' % (
+                sys.executable, os.path.abspath(__file__), sys.argv[3]))
+        except OSError as problem:
+            with socket.create_connection(("127.0.0.1", int(sys.argv[3]))) as tests:
+                tests.sendall(str(problem).encode("utf-8") + b"\n")
+    elif sys.argv[1:2] == ["hands"]:
+        _be_hands(int(sys.argv[2]))
+    else:
+        print(os.linesep.join(describe()))

@@ -14,6 +14,8 @@ jobs:
   win-release:
     name: Windows Qt6 release installer
     runs-on: windows-2022
+    outputs:
+      installer: ${{ steps.installer.outputs.artifact-id }}
 
     steps:
       - uses: actions/checkout@v4
@@ -73,6 +75,7 @@ jobs:
           }
 
       - uses: actions/upload-artifact@v4
+        id: installer
         with:
           name: windows-installer-preview
           path: .\build\installer-inno\bin
@@ -126,11 +129,11 @@ jobs:
   # keyboard, the clipboard and Explorer.  only the other computer is simulated.
   win-installed:
     name: Windows installed program
+    needs: win-release
+    # also if one of the other tests has failed
+    if: ${{ !cancelled() && needs.win-release.outputs.installer }}
     runs-on: windows-2022
     timeout-minutes: 30
-    permissions:
-      actions: read
-      contents: read
     env:
       PYTHONUTF8: 1
       PYTHONUNBUFFERED: 1
@@ -138,13 +141,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # temporary: the installer of an earlier build, while the test itself is being written
       - uses: actions/download-artifact@v4
         with:
           name: windows-installer-preview
           path: installer
-          run-id: 53061616288
-          github-token: ${{ github.token }}
 
       - name: Use the installed program
         run: |

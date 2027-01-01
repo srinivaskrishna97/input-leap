@@ -28,6 +28,7 @@ PROFILE = os.path.join(os.environ["LOCALAPPDATA"], "InputLeap")
 SETTINGS = r"HKCU\Software\InputLeap\InputLeap"
 WINLOGON = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon"
 WORK = r"C:\input-leap-test"
+HELPER = "input-leap-clipboard.exe"
 THIS = "this-pc"
 PORT = 24800
 SERVICE_PORT = 24801
@@ -139,6 +140,7 @@ class AsPc:
     """This computer has the mouse and the keyboard, and the laptop is the other one."""
 
     name = "as the PC"
+    program = "input-leaps.exe"
 
     def __init__(self):
         self.other = SimulatedLaptop("laptop")
@@ -205,6 +207,7 @@ class AsLaptop:
     """The mouse and the keyboard are on the other computer."""
 
     name = "as the laptop"
+    program = "input-leapc.exe"
 
     def __init__(self, certificate):
         self.other = SimulatedDesktop("pc")
@@ -282,6 +285,7 @@ def copy_in_explorer(path):
     """Copies a file or folder with Ctrl+C. Returns the window."""
     desktop.copy_text("something else")
     window = desktop.open_folder_of(path)
+    desktop.bring_to_front(window)
     for _ in range(4):
         desktop.press("ctrl", "c")
         if desktop.wait_for(lambda: desktop.has_format("CF_HDROP"), 2):
@@ -614,13 +618,31 @@ def service_restart(role):
     """After a restart InputLeap works before its window is opened"""
     role.other.disconnect()
     run("net", "stop", "InputLeap")
-    for name in ("input-leaps.exe", "input-leap-clipboard.exe"):
+    for name in ("input-leaps.exe", HELPER):
         check(desktop.wait_for(lambda: not desktop.processes(name), 3, 0.2),
               "%s is left behind" % name)
     begin = time.monotonic()
     run("net", "start", "InputLeap")
     role.reconnect()
     return "the laptop was connected %.1f s after the service started" % (time.monotonic() - begin)
+
+
+def crash(role):
+    """InputLeap is started again after it has been killed, and nothing is left behind"""
+    helpers = desktop.processes(HELPER)
+    check(len(helpers) == 1, "there are %d clipboard helpers" % len(helpers))
+    begin = time.monotonic()
+    run("taskkill", "/f", "/im", role.program)
+    check(role.other.wait(lambda: not role.other.ready, 5), "the connection does not end")
+    role.reconnect()
+    took = time.monotonic() - begin
+
+    def only_new():
+        now = desktop.processes(HELPER)
+        return len(now) == 1 and now != helpers
+    check(desktop.wait_for(only_new, 10, 0.3), "these clipboard helpers run: %s, before it was %s" %
+          (desktop.processes(HELPER), helpers))
+    return "connected again after %.1f s" % took
 
 
 def update(role):
@@ -685,18 +707,24 @@ def log_since(position):
         with open(os.path.join(LOGS, "input-leap.log"), encoding="utf-8", errors="replace") as file:
             # a new file is started when it has become too long
             file.seek(position if position <= log_size() else 0)
-            return file.read().splitlines()
+            lines = [line for line in file.read().splitlines() if line]
     except OSError as error:
         return ["no log: %s" % error]
+    # "[2027-01-01T00:41:38] DEBUG: text" without what is always the same
+    return [line[15:20] + line[21:].replace(" DEBUG:", "") if line.startswith("[") else line
+            for line in lines]
+
+
+# GitHub keeps about 4000 characters
+ANNOTATION_SIZE = 3800
 
 
 def annotate(kind, title, lines):
     """Shows lines next to the build. Its log can only be read after signing in."""
-    # there is room for about 4000 characters
     text = ""
     for line in lines:
-        line = line.replace("%", "%25").replace("\r", "").replace("\n", "%0A")[:3800]
-        if len(text) + len(line) > 3800:
+        line = line.replace("%", "%25").replace("\r", "").replace("\n", "%0A")[:ANNOTATION_SIZE]
+        if len(text) + len(line) > ANNOTATION_SIZE:
             print("::%s title=%s::%s" % (kind, title, text), flush=True)
             text = ""
         text += ("%0A" if text else "") + line
@@ -758,10 +786,16 @@ class Tests:
             line = "FAILED  %s (%.0f s): %s" % (title, time.monotonic() - begin, text)
             self.lines.append(line)
             print(line, flush=True)
+            found = [text, "--- desktop ---"] + what_is_there() + ["--- log of InputLeap ---"]
             # the end of the log is the interesting part
-            log = "\n".join(entry for entry in log_since(position) if "DEBUG2" not in entry)
-            self.failures.append((title, [text, "--- desktop ---"] + what_is_there() +
-                                  ["--- log of InputLeap ---"] + log[-3000:].splitlines()))
+            space = ANNOTATION_SIZE - sum(len(part) + 3 for part in found)
+            log = []
+            for entry in reversed(log_since(position)):
+                space -= len(entry) + 3
+                if space < 0:
+                    break
+                log.insert(0, entry)
+            self.failures.append((title, found + log))
             return False
 
     def run_all(self, role, tests):
@@ -802,7 +836,8 @@ def main():
 
     tests = Tests()
     try:
-        if not tests.run("The installer installs and starts the service", install, INSTALLER):
+        if not tests.run("The tests can use the mouse and the keyboard", desktop.start_hands) or \
+                not tests.run("The installer installs and starts the service", install, INSTALLER):
             return tests.report()
         make_certificate(os.path.join(PROFILE, "SSL", "InputLeap.pem"))
         others = os.path.join(WORK, "other.pem")
@@ -812,13 +847,14 @@ def main():
         laptop = AsLaptop(others)
         if tests.run("This computer connects to a PC", laptop.start):
             tests.recover(laptop)
-            tests.run_all(laptop, BOTH_WAYS + [window_keeps_the_address])
+            tests.run_all(laptop, BOTH_WAYS + [crash, text_from_there, window_keeps_the_address])
         laptop.stop()
 
         pc = AsPc()
         if tests.run("A laptop connects to this computer", pc.start):
-            tests.run_all(pc, [crossing] + BOTH_WAYS + [service_restart, text_from_here, update,
-                                                        sign_in_screen, signed_in])
+            tests.run_all(pc, [crossing] + BOTH_WAYS + [
+                crash, text_from_there, service_restart, text_from_here, update, sign_in_screen,
+                signed_in])
     finally:
         for name in ("input-leap.log", "input-leapd.log"):
             if os.path.exists(os.path.join(LOGS, name)):
