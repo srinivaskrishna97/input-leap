@@ -232,21 +232,22 @@ void schedule_capture(UINT delay_ms)
 
 void capture_and_send()
 {
+    // taken first, so that a change of the clipboard from here on is noticed
+    const DWORD sequence = GetClipboardSequenceNumber();
+
     // contents put on the clipboard by InputLeap came from another screen
     if (MSWindowsClipboard::is_owned_by_us()) {
         if (g_requested) {
             // the core may not recognize them as InputLeap's; tell it, so that it does not
             // capture them by itself
             g_requested = false;
-            if (!send_to_core(kClipboardHelperOwnedMagic,
-                              encode_clipboard_sequence(GetClipboardSequenceNumber()))) {
+            if (!send_to_core(kClipboardHelperOwnedMagic, encode_clipboard_sequence(sequence))) {
                 LOG_WARN("the core did not take the answer about the clipboard");
             }
         }
         return;
     }
 
-    DWORD sequence = GetClipboardSequenceNumber();
     MSWindowsClipboard source(g_window);
     Clipboard clipboard;
     if (!Clipboard::copy(&clipboard, &source)) {
