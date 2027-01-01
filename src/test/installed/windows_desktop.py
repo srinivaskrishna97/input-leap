@@ -318,7 +318,8 @@ def move_mouse(dx, dy=0):
 
 def move_mouse_to(x, y):
     width, height = screen_size()
-    _send(0, dx=(x * 65536 + width // 2) // width, dy=(y * 65536 + height // 2) // height,
+    # Windows cuts off when it turns this into pixels, so it has to be rounded up
+    _send(0, dx=-(-x * 65536 // width), dy=-(-y * 65536 // height),
           dwFlags=MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE)
 
 

@@ -1,7 +1,7 @@
 """Tests InputLeap as users have it: installed, started by its service, and used with the mouse, the
 keyboard, the clipboard and the Explorer of this computer. Only the other computer is simulated.
 
-usage: python run_windows.py <installer> <folder for logs and pictures>
+usage: python run_windows.py <installer> <folder for logs and pictures> [<older installer>]
 
 It is meant for a build machine that nobody uses: it installs InputLeap, moves the mouse, copies,
 pastes, and takes the user off the screen.
@@ -39,6 +39,7 @@ CABLE = 100 * 1000 * 1000
 # from the command line
 INSTALLER = None
 RESULTS = None
+OLDER = None
 
 
 class Failure(Exception):
@@ -341,7 +342,9 @@ def text_from_there(role):
         check(desktop.wait_for_text(text.replace("\n", "\r\n"), 3),
               "there is %r instead of %r" % (desktop.clipboard_text(), text))
         delays.append(time.monotonic() - begin)
-    return "it was here after %s at most" % milliseconds(max(delays))
+    took = ", ".join(milliseconds(delay) for delay in delays)
+    check(max(delays) < 0.6, "it was here after " + took)
+    return "it was here after " + took
 
 
 def text_from_here(role):
@@ -357,7 +360,9 @@ def text_from_here(role):
               "it has not arrived; offers: %s" % role.other.offers[-2:])
         delays.append(time.monotonic() - begin)
         role.enter()
-    return "it was there after %s at most" % milliseconds(max(delays))
+    took = ", ".join(milliseconds(delay) for delay in delays)
+    check(max(delays) < 0.6, "it was there after " + took)
+    return "it was there after " + took
 
 
 def text_from_a_program(role):
@@ -654,6 +659,32 @@ def update(role):
     return "the laptop was connected again after %.0f s; %s" % (took, text_from_there(role))
 
 
+def replace_older(role, older):
+    """An older version is replaced while it runs"""
+    def programs():
+        found = {}
+        for name in (role.program, HELPER, "input-leapd.exe", "input-leap.exe"):
+            with open(os.path.join(PROGRAMS, name), "rb") as file:
+                found[name] = hashlib.sha256(file.read()).hexdigest()
+        return found
+
+    install(older)
+    role.start()
+    before = programs()
+    begin = time.monotonic()
+    install(INSTALLER)
+    role.reconnect()
+    took = time.monotonic() - begin
+    after = programs()
+    same = [name for name in before if before[name] == after[name]]
+    check(not same, "these are still the old ones: %s" % same)
+    for name in (role.program, HELPER, "input-leapd.exe"):
+        check(desktop.wait_for(lambda: len(desktop.processes(name)) == 1, 5, 0.3),
+              "%s runs %d times" % (name, len(desktop.processes(name))))
+    return "the laptop was connected again after %.0f s; %s; %s" % (
+        took, text_from_there(role), text_from_here(role))
+
+
 def sign_in_screen(role):
     """After a restart InputLeap works at the sign-in screen, before anybody has signed in"""
     role.other.disconnect()
@@ -836,13 +867,21 @@ def main():
 
     tests = Tests()
     try:
-        if not tests.run("The tests can use the mouse and the keyboard", desktop.start_hands) or \
-                not tests.run("The installer installs and starts the service", install, INSTALLER):
+        if not tests.run("The tests can use the mouse and the keyboard", desktop.start_hands):
             return tests.report()
         make_certificate(os.path.join(PROFILE, "SSL", "InputLeap.pem"))
         others = os.path.join(WORK, "other.pem")
         make_certificate(others)
         trust(others)
+
+        if OLDER:
+            pc = AsPc()
+            if tests.run("An older version is replaced while it runs, and the new one works at once",
+                         replace_older, pc, OLDER):
+                tests.recover(pc)
+                pc.stop()
+        if not tests.run("The installer installs and starts the service", install, INSTALLER):
+            return tests.report()
 
         laptop = AsLaptop(others)
         if tests.run("This computer connects to a PC", laptop.start):
@@ -868,5 +907,6 @@ if __name__ == "__main__":
                  "runs on a build machine.")
     INSTALLER = os.path.abspath(sys.argv[1])
     RESULTS = os.path.abspath(sys.argv[2])
+    OLDER = os.path.abspath(sys.argv[3]) if len(sys.argv) > 3 and sys.argv[3] else None
     os.makedirs(RESULTS, exist_ok=True)
     sys.exit(main())

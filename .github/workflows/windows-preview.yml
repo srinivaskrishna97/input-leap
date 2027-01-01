@@ -134,6 +134,9 @@ jobs:
     if: ${{ !cancelled() && needs.win-release.outputs.installer }}
     runs-on: windows-2022
     timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: read
     env:
       PYTHONUTF8: 1
       PYTHONUNBUFFERED: 1
@@ -146,10 +149,20 @@ jobs:
           name: windows-installer-preview
           path: installer
 
+      # the version that is in use (bfc471b9), to test the update. GitHub keeps it until 2027-01-13.
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: windows-installer-preview
+          path: older
+          run-id: 38774337375
+          github-token: ${{ github.token }}
+
       - name: Use the installed program
         run: |
           $installer = Get-ChildItem -Path installer -Filter *.exe | Select-Object -First 1
-          python src/test/installed/run_windows.py $installer.FullName results
+          $older = Get-ChildItem -Path older -Filter *.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+          python src/test/installed/run_windows.py $installer.FullName results "$($older.FullName)"
 
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
