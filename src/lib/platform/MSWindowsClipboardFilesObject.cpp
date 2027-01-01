@@ -51,6 +51,9 @@ const std::chrono::milliseconds kLocalCopyProgressInterval(100);
 
 const std::size_t kLocalCopyBlockSize = 1024 * 1024;
 
+// the log tells how long reading a file has taken if at least this much of it was read
+const std::uint64_t kReportedReadSize = 32 * 1024 * 1024;
+
 UINT file_descriptors_format()
 {
     static const UINT format = RegisterClipboardFormatW(L"FileGroupDescriptorW");
@@ -215,8 +218,15 @@ public:
             return STG_E_INVALIDPOINTER;
         }
         std::lock_guard<std::mutex> lock(mutex_);
+        const auto begin = std::chrono::steady_clock::now();
+        if (total_ == 0) {
+            first_read_ = begin;
+        }
         std::size_t count = 0;
         auto result = reader_->read(index_, position_, static_cast<char*>(buffer), size, count);
+        last_read_ = std::chrono::steady_clock::now();
+        waited_ += last_read_ - begin;
+        total_ += count;
         if (result != ClipboardFileReader::Result::Ok) {
             // never a part of what was asked for: that would look like the end of the file
             LOG_WARN("cannot read \"%s\" from another screen: %s", entry_.path.c_str(),
@@ -347,6 +357,12 @@ public:
 private:
     ~FileStream()
     {
+        if (total_ >= kReportedReadSize) {
+            using Seconds = std::chrono::duration<double>;
+            LOG_INFO("%.0f MB of \"%s\" were read in %.1f s, %.1f s of that was waiting for the "
+                     "other screen", static_cast<double>(total_) / 1e6, entry_.path.c_str(),
+                     Seconds(last_read_ - first_read_).count(), Seconds(waited_).count());
+        }
         reader_->end_use();
         if (marshaler_ != nullptr) {
             marshaler_->Release();
@@ -362,6 +378,12 @@ private:
 
     std::mutex mutex_;
     std::uint64_t position_;
+
+    // how much has been read, and how long that took
+    std::uint64_t total_ = 0;
+    std::chrono::steady_clock::time_point first_read_;
+    std::chrono::steady_clock::time_point last_read_;
+    std::chrono::nanoseconds waited_{0};
 };
 
 } // namespace
